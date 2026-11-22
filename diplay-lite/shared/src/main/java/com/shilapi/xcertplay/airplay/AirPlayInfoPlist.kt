@@ -26,7 +26,7 @@ object AirPlayInfoPlist {
 
     fun build(config: AirPlayConfig): Map<String, Any?> {
         val displays = arrayListOf<Any?>(
-            displayEntry(config.main, STREAM_TYPE_MAIN_SCREEN, MAIN_UUID),
+            displayEntry(config.main, STREAM_TYPE_MAIN_SCREEN, MAIN_UUID, config.dockEdge),
         )
         config.cluster?.let { displays.add(displayEntry(it, STREAM_TYPE_ALT_SCREEN, ALT_UUID)) }
 
@@ -169,7 +169,12 @@ object AirPlayInfoPlist {
         )
     }
 
-    private fun displayEntry(display: AirPlayDisplayConfig, type: Int, uuid: String): Map<String, Any?> {
+    private fun displayEntry(
+        display: AirPlayDisplayConfig,
+        type: Int,
+        uuid: String,
+        dockEdge: Int? = null,
+    ): Map<String, Any?> {
         val widthPhysical = AirPlayDisplaySettings.sanitizeReportedPhysicalMm(
             display.widthPhysicalMm ?: AirPlayDisplaySettings.DEFAULT_WIDTH_PHYSICAL_MM,
         )
@@ -193,13 +198,13 @@ object AirPlayInfoPlist {
             "primaryInputDevice" to display.primaryInputDevice,
         )
 
-        entry["viewAreas"] = listOf(areaDict(display))
+        entry["viewAreas"] = listOf(areaDict(display, dockEdge))
         entry["initialViewArea"] = 0
         if (display.initialUrl != null) entry["initialURL"] = display.initialUrl
         return entry
     }
 
-    private fun areaDict(display: AirPlayDisplayConfig): Map<String, Any?> {
+    private fun areaDict(display: AirPlayDisplayConfig, dockEdge: Int? = null): Map<String, Any?> {
         // The session SETUP response enables "viewAreas", so /info must always describe one.
         // A display without custom insets uses the full panel for both the view and safe areas.
         val view = display.viewArea ?: AirPlayInsets()
@@ -220,6 +225,8 @@ object AirPlayInfoPlist {
             "drawUIOutsideSafeArea" to (display.safeAreaDrawOutside ?: true),
         )
         result["safeArea"] = safeArea
+        // vc331 ②：状态栏位置（null 时不写该键，保持 vc330 默认 /info 逐字一致）。
+        dockEdge?.let { result["viewAreaStatusBarEdge"] = it }
         return result
     }
 }

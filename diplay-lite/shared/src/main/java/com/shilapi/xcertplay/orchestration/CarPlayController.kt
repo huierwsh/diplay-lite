@@ -44,6 +44,8 @@ import com.shilapi.xcertplay.network.CarPlayBonjourProtocol
 import com.shilapi.xcertplay.network.WirelessMdnsAnnouncer
 import com.shilapi.xcertplay.network.ConfirmedChannelMemory
 import com.shilapi.xcertplay.network.Ipv6NcmBridge
+import com.shilapi.xcertplay.network.LwipMdnsResponder
+import com.shilapi.xcertplay.network.LwipNcmBridge
 import com.shilapi.xcertplay.network.ManualHotspotManager
 import com.shilapi.xcertplay.network.NetworkFamilyClass
 import com.shilapi.xcertplay.network.NetworkFamilyGuard
@@ -496,7 +498,8 @@ class CarPlayController(
     // vc142：有线会话底层 USB session——close() 时立即关闭以打断阻塞中的 begin 并收回 fd。
     @Volatile private var wiredUsbSession: Iap2UsbSession? = null
     @Volatile private var wiredCsm: Iap2Session? = null
-    @Volatile private var wiredBridge: Ipv6NcmBridge? = null
+    // vc332：内核链路是 Ipv6NcmBridge，用户态 lwIP 链路是 LwipNcmBridge——两者都按 Closeable 收口。
+    @Volatile private var wiredBridge: Closeable? = null
     // 2026-11-07：有线实验（内核 NCM）探测到的网卡快照；实验关闭时恒 null。
     @Volatile private var wiredKernelNcm: KernelNcmInterface? = null
     /** vc180：最近一次有线 attach 失败的可诊断原因（供 [wiredAttachFailureMessage] 生成用户文案）。 */
@@ -4492,7 +4495,7 @@ class CarPlayController(
             }
 
             val ncmHostMac: ByteArray
-            val bridge: Ipv6NcmBridge?
+            val bridge: Closeable?
             if (config.wiredKernelNcmExperiment) {
                 // 2026-11-07：内核 NCM 路径——不建 TUN/VPN、不建 Ipv6NcmBridge、不建 NCM 守护。
                 // 失败直接抛出，由下面的 catch 结束本次会话（不回退 TUN、不自动重试）。
@@ -4501,6 +4504,13 @@ class CarPlayController(
                 wiredKernelNcm = kernelNcm
                 ncmHostMac = kernelNcm.macBytes
                 bridge = null
+            } else if (config.userspaceNetworkEnabled) {
+                // vc332：用户态 lwIP 数据面——不建 TUN/VPN，NCM 以太网帧直接交给 lwIP。
+                val activeNcm = ncm
+                    ?: throw IphoneUsbException.DeviceUnavailable("NCM bridge is required for userspace lwIP")
+                ncmHostMac = activeNcm.hostMac ?: config.hostMac
+                bridge = attachWiredUserspaceNetwork(activeNcm, ncmHostMac)
+                    ?: throw IphoneUsbException.DeviceUnavailable(wiredAttachFailureMessage())
             } else {
                 val activeNcm = ncm
                     ?: throw IphoneUsbException.DeviceUnavailable("NCM bridge is required outside the kernel-NCM experiment")
@@ -4955,6 +4965,81 @@ class CarPlayController(
             debugLog("wired VPN service start failed: ${error.message}")
         }
         return WiredVpnService.awaitTun(timeoutMillis)
+    }
+
+    /**
+     * vc332：用户态 lwIP 数据面 attach——**不建 VpnService、不建 TUN、不弹 VPN 授权**。
+     * 1) [LwipNcmBridge] 把 USB CDC-NCM 以太网帧交给用户态 lwIP（IPv6/NDP/TCP 全在 lwIP 内）；
+     * 2) AirPlay 监听绑 127.0.0.1，主端口与各媒体端口经 [AirPlaySessionListener.onPortBound]
+     *    注册进 lwIP，由 lwIP 把 iPhone 的 TCP/UDP 流中转到本地回环；
+     * 3) mDNS 用 packet 级 [LwipMdnsResponder] 在以太网层直接应答（lwIP 内无真实网卡）。
+     * 失败返回 null 并留下 [lastWiredAttachFailure]，由调用方结束本次会话。
+     */
+    private fun attachWiredUserspaceNetwork(ncm: NcmUsbBridge, hostMac: ByteArray): LwipNcmBridge? {
+        onStatus(CarPlayStatus.AttachingNetwork)
+        debugLog("wired userspace lwIP: no tun/vpn; NCM frames go straight into lwIP")
+        val lwip = LwipNcmBridge(
+            ncm = ncm,
+            hostMac = hostMac,
+            hostLinkLocal = config.linkLocal,
+            onDebugLog = ::debugLog,
+            onDiagnostic = ::debugLog,
+            onError = { error ->
+                debugLog("wired userspace lwIP error: ${error.message ?: error.javaClass.simpleName}")
+                ncmAvoidControlId = ncmLastControlId ?: ncmAvoidControlId
+                // 数据面死而控制面仍活会形成僵尸会话；主动关 CSM 让控制环退出走既有重试链。
+                runCatching { wiredCsm?.close() }
+            },
+        )
+        return try {
+            lwip.start()
+            debugLog("wired userspace lwIP bridge started")
+            val server = AirPlayTcpServer()
+            val listener = object : AirPlaySessionListener by wiredSessionListener() {
+                override fun onPortBound(port: Int, isTcp: Boolean) {
+                    lwip.registerPort(port, isTcp)
+                    debugLog("wired userspace lwIP registered port=$port tcp=$isTcp")
+                }
+            }
+            when (val result = server.attach(
+                bindAddress = InetAddress.getByName("127.0.0.1"),
+                config = airPlayConfig,
+                identity = identity,
+                pairings = pairings,
+                mfi = mfiSession?.client,
+                listener = listener,
+                media = media,
+            )) {
+                is AirPlayTcpServer.AttachResult.Started -> {
+                    airPlayServer = server
+                    lwip.registerPort(result.port, isTcp = true)
+                    debugLog("wired userspace AirPlay listener attached 127.0.0.1 port=${result.port}")
+                    lwip.mdnsResponder = LwipMdnsResponder(
+                        deviceName = airPlayConfig.deviceName,
+                        hostLinkLocal = config.linkLocal,
+                        airPlayPort = result.port,
+                        txtRecords = CarPlayBonjourProtocol.airPlayTxtRecords(airPlayConfig, identity),
+                    )
+                    lwip
+                }
+                is AirPlayTcpServer.AttachResult.Failed -> {
+                    lastWiredAttachFailure = "userspace AirPlay listener: ${result.message}"
+                    debugLog("wired userspace AirPlay attach failed: ${result.message}")
+                    lwip.close()
+                    null
+                }
+                AirPlayTcpServer.AttachResult.AlreadyStarted -> {
+                    debugLog("wired userspace AirPlay transport is already attached")
+                    lwip.close()
+                    null
+                }
+            }
+        } catch (error: Throwable) {
+            lastWiredAttachFailure = error.message ?: error.javaClass.simpleName
+            debugLog("wired userspace lwIP attach failed", error)
+            runCatching { lwip.close() }
+            null
+        }
     }
 
     /**

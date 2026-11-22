@@ -513,6 +513,9 @@ class MainActivity : Activity() {
         LiteLog.log("ui", "onResume")
         // vc101（at8317）：每次回前台重新压系统栏（设置页等场景会唤回）。
         hideSystemBars()
+        // vc331 ②：状态栏位置=底部时再幂等重放一次全屏（收起车机顶栏）。靠左/靠右与
+        // vc330 行为一致（全屏本身是本机常态），不改变现状。
+        applyStatusBarEdgeFullScreen()
         // M6k24：设置页可能改过横竖屏 —— 回主页立即按最新设置强制窗口方向。
         applyOrientationMode(this, LiteConfig.load(this).orientationMode)
         // 1.0.29：设置页可能改过分辨率设定 —— 回主页刷新拉伸模式标志。
@@ -528,14 +531,14 @@ class MainActivity : Activity() {
         maybeAutoConnect()
         // 1.1.4 系统诊断：新装无检测记录时，主界面就绪后延迟 5 秒触发首启快检（可跳过）。
         Diagnostics.quickCheckIfDue(this)
-        // vc297：车机「汽车」键是系统 HOME（实测 mResumedActivity 直接变 huawei Launcher，
-        // 窗口收不到任何 KeyEvent，拦不住）。退而求其次：从桌面点图标回到前台时，若仍在
-        // 激活态且面板收起，直接亮出面板——「断开连接」必须始终可达。
-        if (LiteState.phase == LiteState.Phase.ACTIVE && page == "home" && !panelVisible &&
+        // vc297 → vc332⑤：车机「汽车」键是系统 HOME（窗口收不到 KeyEvent）。用户 11-22 裁定：
+        // 激活态从桌面/倒车切回时自动回 CarPlay 出画页，不再亮面板（原来亮面板是为断开入口，
+        // 现断开改由返回键兜底 onBackPressed L800-805 + 悬浮球保证）。
+        if (LiteState.phase == LiteState.Phase.ACTIVE && page == "home" && panelVisible &&
             ::ballRoot.isInitialized
         ) {
-            setPanelVisible(true)
-            LiteLog.log("ui", "回前台：激活态自动亮面板（汽车键兜底）")
+            setPanelVisible(false)
+            LiteLog.log("ui", "回前台：激活态自动收回面板（回出画页）")
         }
         // vc320：先重置基线、恢复产生者，再允许后台采样；保留跨前后台冷却。
         lastUiFrameNs = 0L
@@ -559,6 +562,11 @@ class MainActivity : Activity() {
         super.onStop()
         // vc247（V12）：切后台/被覆盖 —— 配对页若开着，必须落关窗（不能只靠 dismiss 回调）。
         ExternalBtPairingDialog.onHostBackgrounded()
+    }
+
+    /** vc331 ②：状态栏位置=底部时确保车机顶栏收起（幂等；靠左/靠右走原全屏路径）。 */
+    private fun applyStatusBarEdgeFullScreen() {
+        if (LiteConfig.load(this).statusBarEdge == "bottom") hideSystemBars()
     }
 
     /** vc101（at8317）：API17 兼容的系统栏隐藏——HIDE_NAVIGATION+FULLSCREEN+LOW_PROFILE。 */
@@ -1182,7 +1190,11 @@ class MainActivity : Activity() {
             "settings" -> {
                 val cachedRoot = settingsCachedRoot
                 val cachedPage = settingsPage
-                if (cachedRoot != null && cachedPage != null) {
+                // vc331 ④：解锁状态翻转后必须重建（REENTER 只回显、不重建 View，
+                // 否则连点解锁后重入也看不到新放出的 FE6 菜单）。
+                val unlockChanged = cachedPage != null &&
+                    cachedPage.builtWithFe6Unlock != SettingsPage.fe6MenuUnlocked
+                if (cachedRoot != null && cachedPage != null && !unlockChanged) {
                     // 防御：若该 View 还挂在某个 parent 上（正常不会），先摘下再交给本次 addView。
                     (cachedRoot.parent as? android.view.ViewGroup)?.removeView(cachedRoot)
                     cachedPage.attach(SettingsPage.AttachMode.REENTER)

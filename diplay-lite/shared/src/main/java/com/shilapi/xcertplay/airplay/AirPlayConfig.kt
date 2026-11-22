@@ -40,6 +40,11 @@ data class AirPlayConfig(
     val main: AirPlayDisplayConfig,
     val cluster: AirPlayDisplayConfig? = null,
     val rightHandDrive: Boolean = false,
+    /**
+     * vc331 ②：/info viewArea 的 `viewAreaStatusBarEdge` 声明位。
+     * null = 不写该键（靠左，与 vc330 逐字一致）；1 = dock 在底部；2 = 驾驶员侧（靠右）。
+     */
+    val dockEdge: Int? = null,
     // M6k8 强制固定 7100（勿改回 7000）：部分车机 ROM 的互联组件占 0.0.0.0:7000（K60 实测
     // EADDRINUSE，占用诊断见 AirPlayTcpServer.tcpPortOwners）。TCP 监听、Bonjour 广报、
     // 0x4301 airPlayPort 全部取本字段（同源）；iPhone 按 Bonjour 广告连，改端口不影响协议。

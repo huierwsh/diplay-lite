@@ -50,6 +50,13 @@ interface AirPlaySessionListener {
     fun onDebugLog(message: String) {}
 
     /**
+     * vc332：某个监听端口已绑定（用户态 lwIP NCM 需要把主端口与各媒体端口注册进
+     * lwIP，否则 iPhone 发往这些端口的 TCP/UDP 不会被接管）。默认空实现，既有
+     * 无线/TUN 路径零影响。
+     */
+    fun onPortBound(port: Int, isTcp: Boolean) {}
+
+    /**
      * vc84：Siri 后无声恢复回调。speechrecognition 音频流被 TEARDOWN 后
      * [AirPlaySession.SIRI_AUDIO_RESTORE_TIMEOUT_MS] 内无任何音频 SETUP 重来时触发
      * （FE-6 fe6t2 实证：iPhone 进 Siri 拆媒体音频流、Siri 结束后不再重发 SETUP，
@@ -714,6 +721,7 @@ class AirPlaySession(
                     debugLog("airplay screen stream type=$type dataPort=${port ?: "rejected"}")
                     if (port != null) {
                         activeStreams.add(type)
+                        listener.onPortBound(port, isTcp = true)
                         result.add(linkedMapOf("type" to type, "dataPort" to port))
                     }
                 }
@@ -733,6 +741,8 @@ class AirPlaySession(
                     if (streamResponse != null) {
                         activeStreams.add(type)
                         activeAudioKinds[type] = audioKind
+                        (streamResponse["dataPort"] as? Number)?.toInt()?.let { listener.onPortBound(it, isTcp = false) }
+                        (streamResponse["controlPort"] as? Number)?.toInt()?.let { listener.onPortBound(it, isTcp = false) }
                         result.add(streamResponse)
                     }
                 }
@@ -744,6 +754,7 @@ class AirPlaySession(
                     )
                     if (streamResponse != null) {
                         activeStreams.add(type)
+                        (streamResponse["dataPort"] as? Number)?.toInt()?.let { listener.onPortBound(it, isTcp = true) }
                         result.add(streamResponse)
                     }
                 }
@@ -858,6 +869,7 @@ class AirPlaySession(
     private fun openTiming(peerPort: Int): Int {
         val port = ntp.listen()
         if (peerPort > 0) peerAddress?.let { ntp.start(it, peerPort) }
+        listener.onPortBound(port, isTcp = false)
         return port
     }
 
@@ -881,7 +893,9 @@ class AirPlaySession(
             isDaemon = true
             start()
         }
-        return socket.localPort
+        val port = socket.localPort
+        listener.onPortBound(port, isTcp = false)
+        return port
     }
 
     private fun runKeepAlive(socket: DatagramSocket) {
@@ -969,7 +983,9 @@ class AirPlaySession(
         }
         eventServer = server
         spawnEvent("airplay-event-accept") { acceptEvent(server) }
-        return server.localPort
+        val port = server.localPort
+        listener.onPortBound(port, isTcp = true)
+        return port
     }
 
     /**

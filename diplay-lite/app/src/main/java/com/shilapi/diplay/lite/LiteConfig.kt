@@ -28,6 +28,14 @@ data class LiteConfig(
     val appliedVideoKey: String = "",
     // M6e：强制用软件解码视频（默认关）。给"厂商硬解异常"的机型兜底，也用于二分定位。
     val softwareVideoDecoder: Boolean = false,
+    // vc331 ①：向 iPhone 上报位置（默认关）。勾选即持久化，**下次连接生效**——iPhone 在
+    // 会话开始时主动发 0xFFFA 订阅，会话中途勾选不会补订阅（避免被误判为功能失效）。
+    val locationReportingEnabled: Boolean = false,
+    // vc331 ②：状态栏位置三选项（left=靠左/左舵，right=靠右/右舵，bottom=底部并收起车机顶栏）。
+    // 靠左为默认，与 vc330 的 /info 声明逐字一致（不写 viewAreaStatusBarEdge）。
+    val statusBarEdge: String = "left",
+    // vc331 ③：回声消除总开关（true=工作中，默认；false=用户勾选「关闭回声消除」）。
+    val aecEnabled: Boolean = true,
     // vc197：**实验性** FE6 语音兜底（默认关，仅 FE6 机型可见且生效）。
     // AudioRecord 在 FE6（AK7738）上被 AudioFlinger 灌静音——车机自带语音助手正常收音，
     // 说明音频在，只是不给第三方 record track。打开后：上行采集/发送解耦（静音保活，防 iPhone
@@ -67,6 +75,10 @@ data class LiteConfig(
     // 失败即结束本次会话并明确报错，不回落 TUN。关：维持现有用户态 NCM + TUN 路径。
     // 与 `videoNoCoalesce` 一样“断开重连后生效”，不做连接中热切换。
     val wiredKernelNcmExperiment: Boolean = false,
+    // vc332：有线实验 —— 用户态 lwIP NCM 数据面（老车机专用，默认关）。
+    // 开：有线会话不建 TUN/VPN，USB CDC-NCM 以太网帧交给用户态 lwIP，经 127.0.0.1
+    // 中转 AirPlay；与内核 NCM 实验互斥。关：维持现有内核/TUN 路径。断开重连后生效。
+    val wiredUserspaceNcmExperiment: Boolean = false,
 
     /** vc109：底部触摸失灵区占比‰（0=关闭）。仅影响视频视图高度与触摸映射。 */
     val touchTrimBottomPermille: Int = 0,
@@ -307,6 +319,13 @@ data class LiteConfig(
                     .coerceIn(MIN_DUCK_PERCENT, MAX_DUCK_PERCENT),
                 appliedVideoKey = prefs.getString("applied_video_key", "").orEmpty(),
                 softwareVideoDecoder = prefs.getBoolean("software_video_decoder", false),
+                // vc331 ①：位置上报（默认关）。
+                locationReportingEnabled = prefs.getBoolean("location_reporting_enabled", false),
+                // vc331 ②：状态栏位置（脏值归一为靠左；默认与 vc330 一致）。
+                statusBarEdge = (prefs.getString("status_bar_edge", "left") ?: "left")
+                    .let { if (it == "right" || it == "bottom") it else "left" },
+                // vc331 ③：回声消除（默认开＝AEC 工作中）。
+                aecEnabled = prefs.getBoolean("aec_enabled", true),
                 rootMicFallback = prefs.getBoolean("root_mic_fallback", false),
                 orientationMode = prefs.getString("orientation_mode", "auto") ?: "auto",
                 avPathMode = prefs.getString("av_path_mode", "full") ?: "full",
@@ -327,6 +346,8 @@ data class LiteConfig(
                     .let { if (it.toByteArray(Charsets.UTF_8).size > MAX_USB_BT_NAME_BYTES) "DiPlay Lite" else it },
                 // 2026-11-07：有线实验 —— 内核 NCM 数据面（默认关）。
                 wiredKernelNcmExperiment = prefs.getBoolean("wired_kernel_ncm_experiment", false),
+                // vc332：有线实验 —— 用户态 lwIP NCM 数据面（默认关）。
+                wiredUserspaceNcmExperiment = prefs.getBoolean("wired_userspace_ncm_experiment", false),
                 // vc109（T3 触摸屏下沿物理失灵）：0=关闭；>0=底部失灵区占比‰（154≈1/6.5）。
                 // 视频视图缩进顶部有效区，触摸映射基于视图尺寸自动重映射，死区天然丢弃。
                 touchTrimBottomPermille = prefs.getInt("touch_trim_bottom_permille", 0),
@@ -370,6 +391,12 @@ data class LiteConfig(
                 .putBoolean("speaker_for_calls", config.speakerForCalls)
                 .putInt("nav_duck_percent", config.navDuckPercent)
                 .putBoolean("software_video_decoder", config.softwareVideoDecoder)
+                // vc331 ①：位置上报（下次连接生效）。
+                .putBoolean("location_reporting_enabled", config.locationReportingEnabled)
+                // vc331 ②：状态栏位置三选项。
+                .putString("status_bar_edge", config.statusBarEdge)
+                // vc331 ③：回声消除总开关。
+                .putBoolean("aec_enabled", config.aecEnabled)
                 .putBoolean("root_mic_fallback", config.rootMicFallback)
                 .putString("orientation_mode", config.orientationMode)
                 .putString("av_path_mode", config.avPathMode)
@@ -384,6 +411,8 @@ data class LiteConfig(
                 .putString("usb_bt_dongle_name", config.usbBtDongleName)
                 // 2026-11-07：有线实验 —— 内核 NCM 数据面（默认关）。
                 .putBoolean("wired_kernel_ncm_experiment", config.wiredKernelNcmExperiment)
+                // vc332：有线实验 —— 用户态 lwIP NCM 数据面（默认关）。
+                .putBoolean("wired_userspace_ncm_experiment", config.wiredUserspaceNcmExperiment)
                 .putInt("touch_trim_bottom_permille", config.touchTrimBottomPermille)
                 // vc59 修复（8815 实测）：分辨率设定三键漏写——load 读 video_resolution_mode/
                 // manual_resolution_w/h，但 save 从未写入，导致「手动设定分辨率」确认重启后

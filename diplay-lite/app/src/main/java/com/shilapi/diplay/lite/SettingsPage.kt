@@ -144,6 +144,22 @@ class SettingsPage(private val activity: MainActivity) {
     private lateinit var cbNoCoalesce: CheckBox
     // 2026-11-07：有线实验 —— 内核 cdc_ncm 数据面（默认关）。
     private lateinit var cbWiredKernelNcm: CheckBox
+    // vc332：有线实验 —— 用户态 lwIP NCM 数据面（默认关，与内核 NCM 互斥）。
+    private lateinit var cbWiredUserspaceNcm: CheckBox
+    // vc331 ①：向 iPhone 上报位置（默认不勾，勾选即持久化、下次连接生效）。
+    private lateinit var cbLocationReport: CheckBox
+    // vc331 ②：状态栏位置三选项（互斥；点选弹确认框，确认才落盘）。
+    private lateinit var rgStatusBarEdge: RadioGroup
+    private lateinit var rbEdgeLeft: RadioButton
+    private lateinit var rbEdgeRight: RadioButton
+    private lateinit var rbEdgeBottom: RadioButton
+    // vc331 ③：关闭回声消除（实验项，默认不勾＝AEC 工作中）。
+    private lateinit var cbAecOff: CheckBox
+    // vc331 ④：版本号连点解锁 FE6 菜单（进程内计数，不持久）。
+    private var versionTapCount = 0
+    private var lastVersionTapMs = 0L
+    /** vc331 ④：本次构建时 FE6 菜单是否处于解锁态（供 MainActivity 判断缓存是否需重建）。 */
+    internal var builtWithFe6Unlock = false
     // vc238：麦克风收音增益（0=关闭，1~10 dB）。行内显示当前值，点按弹层用滑块调整。
     private lateinit var micGainValueText: TextView
     private var micGainValue = LiteConfig.DEFAULT_MIC_GAIN_DB
@@ -344,6 +360,50 @@ class SettingsPage(private val activity: MainActivity) {
         // ── 画面设置：分辨率自定义百分比 / 分辨率设定 / 横竖屏切换 ──
         column.addView(sectionLabel("画面设置"), block(top = dip(16), bottom = dip(4)))
         inputScale = buildValueRow(column, "分辨率自定义", "${LiteConfig.MIN_SCALE_PERCENT}% - ${LiteConfig.MAX_SCALE_PERCENT}%") { applyScale(it) }
+        // vc331 ②：状态栏位置三选项（互斥）。靠左=现状；靠右=右舵；底部=收起车机顶栏。
+        // 点选后弹确认框，确认才落盘、下次连接生效；取消回退到原选项。
+        column.addView(subSectionLabel("状态栏位置"), block(top = dip(8), bottom = dip(2)))
+        rgStatusBarEdge = RadioGroup(activity).apply { orientation = LinearLayout.HORIZONTAL }
+        rbEdgeLeft = radio("靠左")
+        rbEdgeRight = radio("靠右")
+        rbEdgeBottom = radio("底部")
+        rgStatusBarEdge.addView(rbEdgeLeft)
+        rgStatusBarEdge.addView(rbEdgeRight)
+        rgStatusBarEdge.addView(rbEdgeBottom)
+        rgStatusBarEdge.setOnCheckedChangeListener { _, checkedId ->
+            if (isLoading) return@setOnCheckedChangeListener
+            refreshRadioDrawables(rgStatusBarEdge)
+            val target = when (checkedId) {
+                rbEdgeRight.id -> "right"
+                rbEdgeBottom.id -> "bottom"
+                else -> "left"
+            }
+            val previous = LiteConfig.load(activity).statusBarEdge
+            if (target == previous) return@setOnCheckedChangeListener
+            AppDialog.Builder(activity)
+                .setTitle("应用状态栏位置")
+                .setMessage(
+                    "状态栏位置将改为「${statusBarEdgeLabel(target)}」。\n\n" +
+                        "点击「应用」后保存，下次连接生效。",
+                )
+                .setNegativeButton("取消") { _, _ ->
+                    isLoading = true
+                    selectStatusBarEdge(previous)
+                    isLoading = false
+                }
+                .setPositiveButton("应用") { _, _ ->
+                    LiteConfig.save(activity, LiteConfig.load(activity).copy(statusBarEdge = target))
+                    Toast.makeText(activity, "已应用，下次连接生效", Toast.LENGTH_SHORT).show()
+                }
+                // 返回键/点击外部关闭也视为取消：回退到原选项，不落盘。
+                .setOnCancelListener {
+                    isLoading = true
+                    selectStatusBarEdge(previous)
+                    isLoading = false
+                }
+                .show()
+        }
+        column.addView(rgStatusBarEdge, block(top = dip(6)))
         // 1.0.29：分辨率设定 —— 保持纵横比（等比 letterbox）/ 拉伸（铺满）/
         // 手动设定分辨率（回报给 iPhone = 手动宽高 ×「分辨率自定义」百分比，重启后生效）。
         // 1.1.3（UI 字号调整）：加回「纵横比设定」小标题；三选改名；选定后弹窗确认、应用并重启。
@@ -602,11 +662,72 @@ class SettingsPage(private val activity: MainActivity) {
         // 仍保留开关便于回退；重新连接后生效。
         cbNoCoalesce = checkbox("视频帧不合并（实验，重连生效）")
         column.addView(cbNoCoalesce, block(bottom = dip(4)))
+        // vc331 ①：位置上报。勾选即持久化，下次连接生效（iPhone 在会话开始时发 0xFFFA 订阅，
+        // 会话中途勾选不会补订阅）。
+        cbLocationReport = checkbox("向 iPhone 上报位置（下次连接生效）")
+        column.addView(cbLocationReport, block(bottom = dip(4)))
+        // vc331 ③：关闭回声消除（实验项）。默认不勾＝AEC 工作中；勾选才关 AEC。
+        // 覆盖通用监听：改动需先弹确认框，确认才落盘（下次连接生效），取消则回退。
+        cbAecOff = checkbox("关闭回声消除（实验项）")
+        cbAecOff.setOnCheckedChangeListener { buttonView, checked ->
+            buttonView.setButtonDrawable(Ui.checkbox(activity, buttonView.isChecked))
+            if (isLoading) return@setOnCheckedChangeListener
+            val previous = LiteConfig.load(activity).aecEnabled
+            val target = !checked
+            if (target == previous) return@setOnCheckedChangeListener
+            AppDialog.Builder(activity)
+                .setTitle("应用回声消除设置")
+                .setMessage(
+                    "默认不勾选＝回声消除工作中；若车机出现无声（麦克风被系统占用）才勾选关闭。" +
+                        "仅关闭当前机型的回声消除，不影响其他设置。\n\n" +
+                        "点击「应用」后保存，下次连接生效。",
+                )
+                .setNegativeButton("取消") { _, _ ->
+                    isLoading = true
+                    buttonView.isChecked = !checked
+                    isLoading = false
+                }
+                .setPositiveButton("应用") { _, _ ->
+                    LiteConfig.save(activity, LiteConfig.load(activity).copy(aecEnabled = target))
+                    Toast.makeText(activity, "已应用，下次连接生效", Toast.LENGTH_SHORT).show()
+                }
+                // 返回键/点击外部关闭也视为取消：回退复选框，不落盘。
+                .setOnCancelListener {
+                    isLoading = true
+                    buttonView.isChecked = !checked
+                    isLoading = false
+                }
+                .show()
+        }
+        column.addView(cbAecOff, block(bottom = dip(4)))
         // 2026-11-07：有线实验 —— 内核 cdc_ncm 数据面。只对老车机（无 /dev/tun 或 TUN 路径不稳）
         // 有意义：勾选后有线路由内核 NCM 承载，本机不再建 TUN/VPN、不抢 NCM 接口。
         // 不做兜底：probe/bind/iAP2 任一失败即结束本次有线会话并明确报错，不回落 TUN。
         cbWiredKernelNcm = checkbox("有线实验：内核 NCM（老车机专用，失败直接报错，重连生效）")
         column.addView(cbWiredKernelNcm, block(bottom = dip(4)))
+        // vc332：用户态 lwIP NCM —— 与内核 NCM 互斥（双数据面必冲突）。勾一个自动关另一个。
+        cbWiredUserspaceNcm = checkbox("有线实验：用户态 NCM（lwIP，老车机专用，重连生效）")
+        cbWiredUserspaceNcm.setOnCheckedChangeListener { buttonView, checked ->
+            buttonView.setButtonDrawable(Ui.checkbox(activity, buttonView.isChecked))
+            if (checked) {
+                val wasLoading = isLoading
+                isLoading = true
+                cbWiredKernelNcm.isChecked = false
+                isLoading = wasLoading
+            }
+            if (!isLoading) persistFromForm()
+        }
+        cbWiredKernelNcm.setOnCheckedChangeListener { buttonView, checked ->
+            buttonView.setButtonDrawable(Ui.checkbox(activity, buttonView.isChecked))
+            if (checked) {
+                val wasLoading = isLoading
+                isLoading = true
+                cbWiredUserspaceNcm.isChecked = false
+                isLoading = wasLoading
+            }
+            if (!isLoading) persistFromForm()
+        }
+        column.addView(cbWiredUserspaceNcm, block(bottom = dip(4)))
         cbBoot = checkbox("开机自启Diplay Lite")        // 1.0.11：开机自动开启蓝牙/热点/Wi-Fi（独立于"开机自启"，任一勾选 BootReceiver 即工作；
         // 1.0.29 Wi-Fi 与热点互斥——勾了热点则 Wi-Fi 自启跳过，STA/AP 不能同开）
         cbBootBluetooth = checkbox("开机自启蓝牙")
@@ -659,7 +780,10 @@ class SettingsPage(private val activity: MainActivity) {
         //  ③ 只做拓扑侦察：仅 B1-B5，约 8s，先确认 root 与「谁占着麦克风」
         // R2（停占用进程）/ R3（解 mic 静音）是写操作，需下面的授权勾选，默认不勾；
         // R3 测完自动回滚，改动前后值全量写报告。结果只进日志与外部私有目录，不上传。
-        if (Fe6Device.isFe6()) {
+        // vc331 ④：连点版本号 5 次可在任意机型解锁本块（进程内有效，重启即隐藏；
+        // 与 AEC 设置项完全解耦——解锁只放菜单，不改变回声消除行为）。
+        builtWithFe6Unlock = fe6MenuUnlocked
+        if (Fe6Device.isFe6() || fe6MenuUnlocked) {
             column.addView(sectionLabel("FE6 车型测试"), block(top = dip(14), bottom = dip(4)))
             column.addView(
                 TextView(activity).apply {
@@ -819,6 +943,22 @@ class SettingsPage(private val activity: MainActivity) {
         tvVersion = TextView(activity).apply {
             setTextColor(Ui.SUB)
             textSize = 13f
+        }
+        // vc331 ④：连点版本号 5 次（2 秒窗口）解锁「FE6 车型测试」整块。计时用
+        // SystemClock 时间戳，不新增线程/Handler/postDelayed。
+        tvVersion.setOnClickListener {
+            val now = android.os.SystemClock.elapsedRealtime()
+            versionTapCount = if (now - lastVersionTapMs > VERSION_TAP_WINDOW_MS) 1 else versionTapCount + 1
+            lastVersionTapMs = now
+            if (versionTapCount >= VERSION_TAP_COUNT) {
+                versionTapCount = 0
+                fe6MenuUnlocked = true
+                Toast.makeText(
+                    activity,
+                    "FE6专属选项已显示，请回主页重入设置页可见",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
         }
         updateButton = smallOutlineButton("检查更新") { }
         updateButton.setOnClickListener { UpdateUi.check(activity, updateButton) }
@@ -1404,6 +1544,11 @@ class SettingsPage(private val activity: MainActivity) {
         cbNoCoalesce.isChecked = config.videoNoCoalesce
         // 2026-11-07：有线实验 —— 内核 NCM（默认关）。
         cbWiredKernelNcm.isChecked = config.wiredKernelNcmExperiment
+        cbWiredUserspaceNcm.isChecked = config.wiredUserspaceNcmExperiment
+        // vc331 ①③②：位置上报 / 回声消除 / 状态栏位置回显。
+        cbLocationReport.isChecked = config.locationReportingEnabled
+        cbAecOff.isChecked = !config.aecEnabled
+        selectStatusBarEdge(config.statusBarEdge)
         // vc238：麦克风收音增益行当前值回显。
         micGainValue = config.micGainDb
         micGainValueText.text = micGainLabel(micGainValue)
@@ -1514,10 +1659,14 @@ class SettingsPage(private val activity: MainActivity) {
                 videoNoCoalesce = cbNoCoalesce.isChecked,
                 // 2026-11-07：有线实验 —— 内核 NCM 数据面（断开重连后生效）。
                 wiredKernelNcmExperiment = cbWiredKernelNcm.isChecked,
+                // vc332：用户态 lwIP NCM 数据面（断开重连后生效，与内核 NCM 互斥）。
+                wiredUserspaceNcmExperiment = cbWiredUserspaceNcm.isChecked,
                 // vc238：麦克风收音增益（0=关闭，1~10 dB，即时生效）。
                 micGainDb = micGainValue,
                 usbBtDongle = rbBtUsb.isChecked,
                 softwareVideoDecoder = cbSoftDecode.isChecked,
+                // vc331 ①：位置上报（下次连接生效）。②③ 由各自确认框单独落盘，此处不碰。
+                locationReportingEnabled = cbLocationReport.isChecked,
                 // vc197：非 FE6 机型根本不创建该控件，保存时恒 false（保持老行为）。
                 rootMicFallback = cbFe6Voice?.isChecked ?: false,
                 orientationMode = currentOrientationMode(),
@@ -1536,6 +1685,13 @@ class SettingsPage(private val activity: MainActivity) {
             Toast.makeText(
                 activity,
                 "内核 NCM 实验已${if (cbWiredKernelNcm.isChecked) "开启" else "关闭"}，断开重连后生效",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+        if (cbWiredUserspaceNcm.isChecked != current.wiredUserspaceNcmExperiment) {
+            Toast.makeText(
+                activity,
+                "用户态 NCM（lwIP）已${if (cbWiredUserspaceNcm.isChecked) "开启" else "关闭"}，断开重连后生效",
                 Toast.LENGTH_SHORT,
             ).show()
         }
@@ -1800,5 +1956,38 @@ class SettingsPage(private val activity: MainActivity) {
 
     private fun toast(message: String) {
         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+    }
+
+    /** vc331 ②：状态栏位置三选项的回显/回退（isLoading 期间静默）。 */
+    private fun selectStatusBarEdge(value: String) {
+        val wasLoading = isLoading
+        isLoading = true
+        when (value) {
+            "right" -> rbEdgeRight.isChecked = true
+            "bottom" -> rbEdgeBottom.isChecked = true
+            else -> rbEdgeLeft.isChecked = true
+        }
+        refreshRadioDrawables(rgStatusBarEdge)
+        isLoading = wasLoading
+    }
+
+    /** vc331 ②：确认框文案用的中文名。 */
+    private fun statusBarEdgeLabel(value: String): String = when (value) {
+        "right" -> "靠右（右舵）"
+        "bottom" -> "底部"
+        else -> "靠左"
+    }
+
+    companion object {
+        /**
+         * vc331 ④：FE6 菜单解锁标志（**仅进程内静态，不写 SharedPreferences/文件**）。
+         * 进程重启或 Activity 重建即复位，等价于「软件重新打开则隐藏」。
+         */
+        @Volatile
+        internal var fe6MenuUnlocked: Boolean = false
+
+        /** 连点窗口与次数（5 次 / 2 秒）。 */
+        private const val VERSION_TAP_COUNT = 5
+        private const val VERSION_TAP_WINDOW_MS = 2000L
     }
 }
