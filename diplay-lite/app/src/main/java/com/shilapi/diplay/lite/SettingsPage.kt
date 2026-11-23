@@ -138,6 +138,11 @@ class SettingsPage(private val activity: MainActivity) {
     private lateinit var rbFps60: RadioButton
     private lateinit var cbSpeaker: CheckBox
     private lateinit var cbVoiceMedia: CheckBox
+    // vc317L：启动时自动打开车机自带「蓝牙音乐」（媒体走蓝牙方案的配套）。
+    // vc317L5：事件驱动的页面切换（开机不拉、听到音乐才拉、停了回收音机）。
+    private lateinit var cbBtMusicOnPlay: CheckBox
+    private lateinit var cbRadioOnMusicStop: CheckBox
+    private lateinit var cbMediaReturnToSelf: CheckBox
     // vc156（上游 0.2.21 预缓冲移植）：媒体预缓冲开关。
     private lateinit var cbPrebuffer: CheckBox
     // vc237（A1）：视频待渲帧不合并（按 VSYNC 逐帧上屏）。vc238 起默认开，移至体验优化区。
@@ -636,6 +641,25 @@ class SettingsPage(private val activity: MainActivity) {
         column.addView(cbSoftDecode, block(bottom = dip(2)))
         column.addView(cbSpeaker, block(bottom = dip(2)))
         column.addView(cbVoiceMedia, block(bottom = dip(2)))
+        // vc330L：开机不再拉起任何车机页面（会把正在放的收音机顶掉）。
+        // vc317L5：不要再"开机就拉"（会把收音机顶掉）。改成听到音乐才开始拉。
+        cbBtMusicOnPlay = checkbox("检测到音乐开始播放时，自动打开蓝牙音乐页（不影响正在放的收音机）")
+        column.addView(cbBtMusicOnPlay, block(bottom = dip(2)))
+        cbRadioOnMusicStop = checkbox("音乐停止后，自动切回车机收音机")
+        cbMediaReturnToSelf = checkbox("切页后立即回到 DiPlay（后台切换，会闪一下）")
+        column.addView(cbRadioOnMusicStop, block(bottom = dip(2)))
+        column.addView(
+            entryRow("页面识别：蓝牙音乐 / 收音机（点这里重新扫描）") {
+                MediaPages.forget()
+                val bt = MediaPages.btMusic(activity)
+                val radio = MediaPages.radio(activity)
+                toast(
+                    "蓝牙音乐：${bt?.className?.substringAfterLast('.') ?: "未找到"}　" +
+                        "收音机：${radio?.className?.substringAfterLast('.') ?: "未找到"}",
+                )
+            },
+            block(bottom = dip(2)),
+        )
         // vc238：麦克风收音增益行 —— 入口显示当前值，点按弹共用的滑块弹层（横竖屏同一套布局）。
         column.addView(micGainRow(), block(top = dip(6), bottom = dip(2)))
 
@@ -1399,6 +1423,9 @@ class SettingsPage(private val activity: MainActivity) {
         }
         cbSpeaker.isChecked = config.speakerForCalls
         cbVoiceMedia.isChecked = config.voiceRoutedToMedia
+        cbBtMusicOnPlay.isChecked = config.btMusicOnPlay
+        cbRadioOnMusicStop.isChecked = config.radioOnMusicStop
+        cbMediaReturnToSelf.isChecked = config.mediaReturnToDiplay
         cbPrebuffer.isChecked = config.audioPrebuffer
         // vc238：A1 —— 视频待渲帧不合并（默认开，旧键已由 LiteConfig 迁移重置）。
         cbNoCoalesce.isChecked = config.videoNoCoalesce
@@ -1509,6 +1536,9 @@ class SettingsPage(private val activity: MainActivity) {
                 },
                 speakerForCalls = cbSpeaker.isChecked,
                 voiceRoutedToMedia = cbVoiceMedia.isChecked,
+                btMusicOnPlay = cbBtMusicOnPlay.isChecked,
+                radioOnMusicStop = cbRadioOnMusicStop.isChecked,
+                mediaReturnToDiplay = cbMediaReturnToSelf.isChecked,
                 audioPrebuffer = cbPrebuffer.isChecked,
                 // vc238：A1 —— 视频待渲帧不合并（重连生效）。
                 videoNoCoalesce = cbNoCoalesce.isChecked,
@@ -1798,6 +1828,11 @@ class SettingsPage(private val activity: MainActivity) {
         }, "diplay-gitee-upload").start()
     }
 
+    /**
+     * vc317L：选择车机自带的「蓝牙音乐」应用。
+     * 扫描所有可启动应用，按标签/包名含「音乐/蓝牙/music/bluetooth/a2dp/bt/audio」筛选，
+     * 选中后把 "包名/类名" 存进配置，供启动时自动拉起。
+     */
     private fun toast(message: String) {
         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
     }

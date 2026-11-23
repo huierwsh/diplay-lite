@@ -29,8 +29,10 @@ android {
         // 覆盖；出包时改错一处即打错版本，已移除。
         // 构建标识：T15 曾因 versionName 恒为 0.1-lite 而误跑旧包、结论作废。
 
-        versionCode = 330
-        versionName = "1.7.1-vc330"
+        // 本地包（AC8227L 诊断用）：大版本跟随上游 vc330，三位小版本为本地改动序号。
+        // 330.001 → versionCode 330001（上游规则见文件末尾的版本自检）。
+        versionCode = 330005
+        versionName = "1.7.1-vc330.005"
     }
 
     // 日志上云 token 脱敏（公开源码前置条件）：不再硬编码进源码，改由 local.properties
@@ -283,23 +285,29 @@ tasks.register("ciRelease") {
 // 等任何构建都会触发，无需额外手动跑任务。
 run {
     val checkedName = android.defaultConfig.versionName ?: ""
+    // 本地约定：大版本跟随上游 + 三位小版本（vc317.001 → 317001）。
     val checkedCode = android.defaultConfig.versionCode
-    val versionNamePattern = Regex("""^\d\.\d\.\d-vc\d+$""")
+    val versionNamePattern = Regex("""^\d\.\d\.\d-vc\d+(\.\d{3})?$""")
     if (!versionNamePattern.matches(checkedName)) {
         throw GradleException(
-            "VERSION CHECK FAILED: versionName=\"$checkedName\" does not match a.b.c-vcN.\n" +
-                "  expected: each of a/b/c is ONE digit 0-9, then \"-vc<versionCode>\" (e.g. 1.5.1-vc250)\n" +
-                "  actual:   versionName=\"$checkedName\", versionCode=$checkedCode\n" +
-                "  rule: sync spec section 8 (工程文档/10-同步规范.md §8)"
+            "VERSION CHECK FAILED: versionName=\"$checkedName\" does not match a.b.c-vcN or a.b.c-vcN.mmm.\n" +
+                "  expected: \"-vc<versionCode>\"（上游原版）或 \"-vc<大版本>.<三位小版本>\"（本地包，如 1.7.0-vc317.001）\n" +
+                "  actual:   versionName=\"$checkedName\", versionCode=$checkedCode"
         )
     }
-    val nameCode = checkedName.substringAfter("-vc").toIntOrNull()
-    if (nameCode != checkedCode) {
+    val tail = checkedName.substringAfter("-vc")
+    val derivedCode = if (tail.contains('.')) {
+        val major = tail.substringBefore('.').toIntOrNull()
+        val minor = tail.substringAfter('.').toIntOrNull()
+        if (major != null && minor != null) major * 1000 + minor else null
+    } else {
+        tail.toIntOrNull()
+    }
+    if (derivedCode != checkedCode) {
         throw GradleException(
-            "VERSION CHECK FAILED: vc in versionName (${nameCode ?: "unparsable"}) != versionCode ($checkedCode).\n" +
-                "  expected: versionName ends with \"-vc$checkedCode\"\n" +
-                "  actual:   versionName=\"$checkedName\", versionCode=$checkedCode\n" +
-                "  rule: sync spec section 8 (工程文档/10-同步规范.md §8)"
+            "VERSION CHECK FAILED: vc in versionName (${derivedCode ?: "unparsable"}) != versionCode ($checkedCode).\n" +
+                "  expected: 上游版 = vcN ↔ N；本地版 = vc<major>.<mmm> ↔ major*1000+mmm（如 vc317.001 ↔ 317001）\n" +
+                "  actual:   versionName=\"$checkedName\", versionCode=$checkedCode"
         )
     }
 }

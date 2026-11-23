@@ -23,6 +23,8 @@ class LiteApp : Application() {
         LiteLog.attachFileLog(directory)
         // vc250：共享层 USB/权限阶段直接落同一个日志出口（服务未起也能记）。
         CarPlayStageLog.install { stage, detail -> LiteLog.stage(stage, detail) }
+        // vc317L5：A2DP 播放状态监听（音乐开始 → 打开蓝牙音乐页；停止 → 回收音机）。
+        MediaWatcher.start(this)
         // vc250（VC248-10）：keepalive 判死等共享层失败也走同一 failure 出口。
         CarPlayStageLog.installFailure { stage, failureClass, detail ->
             LiteLog.failure(stage, failureClass, detail)

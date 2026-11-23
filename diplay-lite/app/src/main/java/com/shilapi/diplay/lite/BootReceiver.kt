@@ -194,18 +194,25 @@ class BootReceiver : BroadcastReceiver() {
     /**
      * 开启热点（沿用系统已有 AP 配置）。反射调用隐藏 API setWifiApEnabled（API16-25 可用）。
      * T57 教训：低版本兼容对方法存在性一律反射 + runCatching，不信任白牌 ROM。
+     *
+     * vc317L：拆出 [tag] 与 [readyWaitMs]，供连接前自检复用（原实现只由开机流程调用一次，
+     * 连接流程只有"检查"没有"开启"，热点中途被系统关掉后整轮连接直接失败）。
      */
-    private fun ensureHotspotOn(context: Context) {
+    private fun ensureHotspotOn(
+        context: Context,
+        tag: String = "boot",
+        readyWaitMs: Int = 10_000,
+    ): Boolean {
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         if (wifi == null) {
-            LiteLog.log("boot", "WifiManager 不可用，跳过热点自启")
-            return
+            LiteLog.log(tag, "WifiManager 不可用，跳过热点自启")
+            return false
         }
         val beforeState = wifiApState(wifi)
-        LiteLog.log("boot", "热点自启前 AP state=$beforeState（13=已开启）")
+        LiteLog.log(tag, "热点自启前 AP state=$beforeState（13=已开启）")
         if (beforeState == 13) {
-            LiteLog.log("boot", "热点已开启")
-            return
+            LiteLog.log(tag, "热点已开启")
+            return true
         }
         // STA/AP 模式互斥：先关 Wi-Fi 再起 AP
         try {
@@ -213,7 +220,7 @@ class BootReceiver : BroadcastReceiver() {
                 .getMethod("setWifiEnabled", Boolean::class.javaPrimitiveType)
                 .invoke(wifi, false)
         } catch (error: Throwable) {
-            LiteLog.log("boot", "关闭 Wi-Fi 失败（${error.javaClass.name}）: ${error.message}")
+            LiteLog.log(tag, "关闭 Wi-Fi 失败（${error.javaClass.name}）: ${error.message}")
         }
         try {
             Thread.sleep(800)
@@ -225,19 +232,18 @@ class BootReceiver : BroadcastReceiver() {
                 .invoke(wifi, null, true) as? Boolean ?: false
         } catch (error: Throwable) {
             // vc303：显式捕获并把类名记进日志（NoSuchMethodError 是 Error，runCatching 会吞成 false）。
-            LiteLog.log("boot", "setWifiApEnabled 调用异常（${error.javaClass.name}）: ${error.message}")
+            LiteLog.log(tag, "setWifiApEnabled 调用异常（${error.javaClass.name}）: ${error.message}")
             false
         }
         if (!started) {
-            LiteLog.log("boot", "热点自启被拒绝 setWifiApEnabled=false AP state=${wifiApState(wifi)}")
-            return
+            LiteLog.log(tag, "热点自启被拒绝 setWifiApEnabled=false AP state=${wifiApState(wifi)}")
+            return wifiApState(wifi) == 13
         }
         // vc303（BOOT-300-01）：setWifiApEnabled 返回 true 不代表 AP 已起——轮询 AP state，
         // 把「已执行但失败」与「已执行且成功」区分开（原实现只调一次、不校验结果）。
-        val apReadyWaitMs = 10_000
         var waited = 0
         var state = wifiApState(wifi)
-        while (waited < apReadyWaitMs && state != 13) {
+        while (waited < readyWaitMs && state != 13) {
             try {
                 Thread.sleep(500)
             } catch (_: InterruptedException) {
@@ -247,9 +253,20 @@ class BootReceiver : BroadcastReceiver() {
             state = wifiApState(wifi)
         }
         LiteLog.log(
-            "boot",
+            tag,
             "热点自启结果=${if (state == 13) "ready" else "timeout"} AP state=$state waited=${waited}ms",
         )
+        return state == 13
+    }
+
+    companion object {
+        /**
+         * vc317L：连接前热点自检。勾了"开机自动开启热点"且通道非 usb 时，由
+         * [LiteSessionService] 在 [startController] 之前调用：AP 未开（11/12/15）就先开，
+         * 最长等 6s，返回 true = 已就绪（13）。
+         */
+        fun ensureHotspotForConnect(context: Context): Boolean =
+            BootReceiver().ensureHotspotOn(context, "connect", 6_000)
     }
 
     /** 反射读取 AP 状态（13=ENABLED）；取不到返回 -1 并记录异常类名。 */

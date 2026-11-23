@@ -16,9 +16,12 @@ import android.content.IntentFilter
 import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.Base64
 import android.view.WindowManager
+import com.shilapi.xcertplay.diag.boundedTrace
 import com.shilapi.xcertplay.CarPlayFailureClass
 import com.shilapi.xcertplay.airplay.AirPlayConfig
 import com.shilapi.xcertplay.airplay.AirPlayContact
@@ -202,6 +205,8 @@ class LiteSessionService : Service() {
             LiteLog.endSession()
             // vc239（LOG-238-02）：清锚点代际的「等链路」状态，避免下次连接误沿用本代。
             AnchorLog.onSessionEnded()
+            // vc330L4：会话结束清媒体心跳与切换状态——断开不等于音乐停止，不据此回收音机。
+            MediaWatcher.onSessionEnded()
         }
 
         override fun onTransportError(message: String) {
@@ -306,7 +311,27 @@ class LiteSessionService : Service() {
         T3NetProbe.schedule(this, "session")
         // vc250-03：服务侧发起连接即开启本次计时会话（各阶段 t/dt 与汇总的起点），重复连接重置。
         LiteLog.beginSession()
-        startController()
+        // vc317L：连接前热点自检 —— 勾了"开机自动开启热点"且通道非 usb 时，AP 未开就先开。
+        // 原实现只在 BOOT_COMPLETED 跑一次，系统中途关掉热点后整轮连接卡在
+        // "The car hotspot is off."（日志里 hotstart 只有一行 autoAp=true）。
+        val needHotspot = LiteConfig.load(this).bootAutoHotspot && requestedChannel != "usb"
+        if (needHotspot) {
+            Thread {
+                LiteLog.log("service", "连接前热点自检开始 channel=$requestedChannel")
+                val ready = try {
+                    BootReceiver.ensureHotspotForConnect(this)
+                } catch (error: Throwable) {
+                    LiteLog.log("service", "连接前热点自检异常: ${error.boundedTrace()}")
+                    false
+                }
+                LiteLog.log("service", "连接前热点自检结果=${if (ready) "ready" else "not-ready"}")
+                Handler(Looper.getMainLooper()).post {
+                    if (current === this) startController()
+                }
+            }.start()
+        } else {
+            startController()
+        }
         return START_STICKY
     }
 

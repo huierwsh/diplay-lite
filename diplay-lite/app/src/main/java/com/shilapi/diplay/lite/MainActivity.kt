@@ -158,6 +158,8 @@ class MainActivity : Activity() {
     private var shownDisplayText: String? = null
     // 自动连接一个进程生命周期只发起一次，避免用户断开后再被拉起
     private var autoConnectTried = false
+    // vc317L4：onPause 时压在 DiPlay 之上的那个应用包名（判断是倒车影像还是桌面）。
+    private var coveringPackage: String? = null
     // vc245：手动重连的退避状态（运行中 = 已在重试链里，防重复点击叠加）。
     private var dongleRetryRunning = false
     private var dongleRetryAttempt = 0
@@ -531,11 +533,19 @@ class MainActivity : Activity() {
         // vc297：车机「汽车」键是系统 HOME（实测 mResumedActivity 直接变 huawei Launcher，
         // 窗口收不到任何 KeyEvent，拦不住）。退而求其次：从桌面点图标回到前台时，若仍在
         // 激活态且面板收起，直接亮出面板——「断开连接」必须始终可达。
-        if (LiteState.phase == LiteState.Phase.ACTIVE && page == "home" && !panelVisible &&
+        // vc317L4：只在"刚刚被桌面盖住"时亮面板。挂倒挡时盖住 DiPlay 的是倒车影像，
+        // 退出倒挡回来必须继续显示 CarPlay 画面（原来不分场合一律亮面板，被当成"回主界面"）。
+        val coveredByHome = coveringPackage != null && coveringPackage == homePackage()
+        LiteLog.log(
+            "ui",
+            "回前台判定 covering=${coveringPackage ?: "none"} home=${homePackage() ?: "none"} 亮面板=$coveredByHome",
+        )
+        coveringPackage = null
+        if (coveredByHome && LiteState.phase == LiteState.Phase.ACTIVE && page == "home" && !panelVisible &&
             ::ballRoot.isInitialized
         ) {
             setPanelVisible(true)
-            LiteLog.log("ui", "回前台：激活态自动亮面板（汽车键兜底）")
+            LiteLog.log("ui", "回前台：从桌面返回，激活态自动亮面板（汽车键兜底）")
         }
         // vc320：先重置基线、恢复产生者，再允许后台采样；保留跨前后台冷却。
         lastUiFrameNs = 0L
@@ -551,8 +561,36 @@ class MainActivity : Activity() {
         removeUiFrameMonitor()
         handler.removeCallbacks(uiHeartbeat)
         super.onPause()
-        LiteLog.log("ui", "onPause")
+        // vc317L4：只记"被谁盖住"，供回前台时判断该不该亮面板。
+        // 倒车影像（摄像头界面）盖上来 → 退出倒挡回来时不应弹面板（应继续显示 CarPlay 画面）；
+        // 只有"汽车键/桌面"才是需要亮面板的场合。
+        coveringPackage = topTaskPackage()
+        LiteLog.log("ui", "onPause covering=${coveringPackage ?: "unknown"}")
         handler.removeCallbacks(refreshTask)
+    }
+
+    /** 当前任务栈最上层的包名（非本应用时才有意义；API17 可用，API21+ 只返回本应用）。 */
+    private fun topTaskPackage(): String? {
+        val am = getSystemService(ACTIVITY_SERVICE) as? android.app.ActivityManager ?: return null
+        return try {
+            @Suppress("DEPRECATION")
+            am.getRunningTasks(1).firstOrNull()?.topActivity?.packageName
+                ?.takeIf { it != packageName }
+        } catch (error: Throwable) {
+            LiteLog.log("ui", "读取任务栈失败: ${error.javaClass.name}")
+            null
+        }
+    }
+
+    /** 系统桌面（HOME）的包名，用于区分"回到桌面"和"被倒车影像盖住"。 */
+    private fun homePackage(): String? {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        return try {
+            @Suppress("DEPRECATION")
+            packageManager.resolveActivity(intent, 0)?.activityInfo?.packageName
+        } catch (error: Throwable) {
+            null
+        }
     }
 
     override fun onStop() {

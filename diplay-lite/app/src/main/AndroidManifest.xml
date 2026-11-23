@@ -1,10 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- vc317L：需要列举车机自带的「蓝牙音乐」应用（设置页选择器 / 启动时自动拉起）。
+         API 30+ 包可见性限制下，不声明 queries 查不到其它应用的启动入口；API 29- 忽略该节点。 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <!-- 无线链路所需（4.1 均为安装即授予的普通权限，无运行时权限） -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <!-- vc317L：设置页「记住上一个应用」需要读取任务栈（API17 可用；API21+ 系统已限制，
+         只返回本应用自己的任务，因此结果为空时程序会提示改用列表选择，不做猜测）。 -->
+    <uses-permission android:name="android.permission.GET_TASKS" />
     <!-- M6k16 中继通道：addNetwork/enableNetwork/reconnect 需要它 -->
     <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <!-- mDNS 组播存活的关键（难点 B1） -->

@@ -67,6 +67,16 @@ data class LiteConfig(
     // 失败即结束本次会话并明确报错，不回落 TUN。关：维持现有用户态 NCM + TUN 路径。
     // 与 `videoNoCoalesce` 一样“断开重连后生效”，不做连接中热切换。
     val wiredKernelNcmExperiment: Boolean = false,
+    // vc317L：用户选定的蓝牙音乐应用（"包名/类名"）。空 = 未选，拉起时取候选列表第一个。
+    val btMusicComponent: String = "",
+    // vc317L5：「收音机」页面（"包名/类名"）。空 = 按类名 RadioMainActivity 自动识别。
+    val radioComponent: String = "",
+    // vc317L5：检测到 A2DP 开始播放 → 自动打开蓝牙音乐页（默认开）。
+    val btMusicOnPlay: Boolean = true,
+    // vc317L5：音乐停止 → 自动回到收音机页（默认开）。
+    val radioOnMusicStop: Boolean = true,
+    // vc330L：切页后自动把 DiPlay 拉回前台（"后台切换"，会闪一下）。
+    val mediaReturnToDiplay: Boolean = true,
 
     /** vc109：底部触摸失灵区占比‰（0=关闭）。仅影响视频视图高度与触摸映射。 */
     val touchTrimBottomPermille: Int = 0,
@@ -327,6 +337,12 @@ data class LiteConfig(
                     .let { if (it.toByteArray(Charsets.UTF_8).size > MAX_USB_BT_NAME_BYTES) "DiPlay Lite" else it },
                 // 2026-11-07：有线实验 —— 内核 NCM 数据面（默认关）。
                 wiredKernelNcmExperiment = prefs.getBoolean("wired_kernel_ncm_experiment", false),
+                // vc317L：蓝牙音乐自启与所选应用（默认关 / 未选）。
+                btMusicComponent = prefs.getString("bt_music_component", "").orEmpty(),
+                radioComponent = prefs.getString("radio_component", "").orEmpty(),
+                btMusicOnPlay = prefs.getBoolean("bt_music_on_play", true),
+                radioOnMusicStop = prefs.getBoolean("radio_on_music_stop", true),
+                mediaReturnToDiplay = prefs.getBoolean("media_return_to_diplay", true),
                 // vc109（T3 触摸屏下沿物理失灵）：0=关闭；>0=底部失灵区占比‰（154≈1/6.5）。
                 // 视频视图缩进顶部有效区，触摸映射基于视图尺寸自动重映射，死区天然丢弃。
                 touchTrimBottomPermille = prefs.getInt("touch_trim_bottom_permille", 0),
@@ -384,6 +400,12 @@ data class LiteConfig(
                 .putString("usb_bt_dongle_name", config.usbBtDongleName)
                 // 2026-11-07：有线实验 —— 内核 NCM 数据面（默认关）。
                 .putBoolean("wired_kernel_ncm_experiment", config.wiredKernelNcmExperiment)
+                // vc317L：蓝牙音乐自启 + 所选应用。
+                .putString("bt_music_component", config.btMusicComponent)
+                .putString("radio_component", config.radioComponent)
+                .putBoolean("bt_music_on_play", config.btMusicOnPlay)
+                .putBoolean("radio_on_music_stop", config.radioOnMusicStop)
+                .putBoolean("media_return_to_diplay", config.mediaReturnToDiplay)
                 .putInt("touch_trim_bottom_permille", config.touchTrimBottomPermille)
                 // vc59 修复（8815 实测）：分辨率设定三键漏写——load 读 video_resolution_mode/
                 // manual_resolution_w/h，但 save 从未写入，导致「手动设定分辨率」确认重启后

@@ -365,6 +365,8 @@ class AndroidMediaSink(
     }
 
     override fun onAudioRtp(type: Int, format: AudioFormat, rtp: ByteArray, sample: Int) {
+        // vc330L4：媒体流心跳交给 app 层（4.2 车机不发 A2DP 播放状态广播，只能从这里判音乐）。
+        if (format.audioType == "media") MediaPulse.onMediaPacket()
         audioRenderer(type, format).submit(rtp, sample)
     }
 
@@ -1730,6 +1732,19 @@ private class AudioRenderer(
                 report("Audio: decoder absent，跳过创建 mime=$mime codec=${format.codec} type=${format.payloadType}（本机无该组件，创建会原生崩进程）")
                 null
             } else {
+                // vc317L（AC8227L/API17）：AAC 软解优先。
+                // 实测该机型 createDecoderByType("audio/mp4a-latm") 挑中厂商
+                // OMX.mtk.audio.decoder.aac，allocate 即 IOException（Failed to allocate
+                // component instance）→ 连接成功、画面正常，唯独媒体整条静音。
+                // 改为按组件名优先 OMX.google.* 软解，逐个 configure/start，全失败再回落默认路径。
+                val software = if (mime == MediaFormat.MIMETYPE_AUDIO_AAC) {
+                    createSoftwareAudioDecoder(mediaFormat, mime)
+                } else {
+                    null
+                }
+                if (software != null) {
+                    software
+                } else {
                 report("Audio: creating decoder mime=$mime codec=${format.codec} type=${format.payloadType}")
                 val created = MediaCodec.createDecoderByType(mime)
                 try {
@@ -1743,12 +1758,52 @@ private class AudioRenderer(
                     runCatching { created.release() }
                     throw error
                 }
+                }
             }
         } catch (error: Exception) {
             Log.e(TAG, "audio decoder configuration failed mime=$mime | ${error.boundedTrace()}")
             report("Audio: decoder unavailable mime=$mime codec=${format.codec} type=${format.payloadType}")
             null
         }
+    }
+
+    /**
+     * vc317L：只按组件名挑软件解码器（音频用）。绝不按 mime 猜不存在的组件（T32 教训：
+     * 那会在厂商 OMX 层原生崩进程）。全失败返回 null，由调用方回落默认路径。
+     */
+    private fun createSoftwareAudioDecoder(mediaFormat: MediaFormat, mime: String): MediaCodec? {
+        val names = try {
+            decoderNamesFor(mime).filter(::isSoftwareDecoderName)
+        } catch (error: Throwable) {
+            report("Audio: software decoder lookup failed error=${error.javaClass.name}")
+            emptyList()
+        }
+        if (names.isEmpty()) {
+            report("Audio: no software decoder for mime=$mime，回落默认路径")
+            return null
+        }
+        report("Audio: decoder candidates names=$names type=${format.payloadType}")
+        for (name in names) {
+            report("Audio: trying software decoder name=$name type=${format.payloadType}")
+            val created = try {
+                MediaCodec.createByCodecName(name)
+            } catch (error: Throwable) {
+                report("Audio: software decoder create failed name=$name error=${error.javaClass.name}")
+                null
+            } ?: continue
+            try {
+                created.configure(mediaFormat, null, null, 0)
+                created.start()
+                Log.i(TAG, "audio software decoder configured mime=$mime name=$name")
+                report("Audio: decoder ready mime=$mime name=$name type=${format.payloadType}")
+                return created
+            } catch (error: Throwable) {
+                runCatching { created.release() }
+                report("Audio: software decoder configure failed name=$name error=${error.javaClass.name}")
+            }
+        }
+        report("Audio: all software decoders failed mime=$mime，回落默认路径")
+        return null
     }
 
     private fun createTrack() {
