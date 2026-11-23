@@ -35,6 +35,8 @@ class CarPlayMediaEngine(
     private val sink: MediaSink,
     private val microphoneEnabled: Boolean = false,
     private val audioCaptureDirectory: File? = null,
+    /** vc331 ③：回声消除总开关（默认开；由设置页「关闭回声消除（实验项）」控制）。 */
+    private val aecEnabled: Boolean = true,
 ) : AirPlayMediaHandler {
     internal data class StreamKey(
         val session: AirPlaySession,
@@ -362,6 +364,8 @@ class CarPlayMediaEngine(
             bindAddress = session.localAddress?.takeIf {
                 (it is Inet6Address) == (host is Inet6Address)
             },
+            // vc331 ③：回声消除开关随连接固化（下次连接生效）。
+            aecEnabled = aecEnabled,
         )
     }
 

@@ -517,6 +517,12 @@ internal class MicrophoneUplink(
      * 显式挂到录音会话上；某台机器不支持就只记日志，**绝不阻断收音**。
      */
     private fun attachAudioEffects(recorder: AudioRecord): String {
+        // vc331 ③：回声消除总开关。用户勾选「关闭回声消除」时，四个挂载点统一走这里
+        // 短路——先释放上一轮实例（防泄漏）再直接返回，不创建 AEC/NS。
+        if (!config.aecEnabled) {
+            releaseEffects()
+            return "effects=off"
+        }
         val session = recorder.audioSessionId
         if (session <= 0) return "audioEffect=session-unavailable"
         // vc178：换源时旧 AEC/NS 从不 release——每次静默自愈轮换都泄漏一对 AudioEffect
@@ -1556,10 +1562,10 @@ internal class MicrophoneUplink(
             } catch (_: Exception) {
             }
             // vc178 教训：旧实例的 AEC/NS 必须释放，否则每次升级泄漏一对 AudioEffect。
-            // 升级后的通路**不挂效果**——AEC/NS 本身也是「全零」的嫌疑之一（未设
-            // MODE_IN_COMMUNICATION 时部分 HAL 的 AEC 会把输入打成静音），这里顺带把它
-            // 变成一个可观测变量。
-            releaseEffects()
+            // vc331 ③：升级后的新实例也必须按总开关挂效果（历史缺陷：这里故意不挂，导致
+            // 一旦发生声道升级就再无回声消除；本版改为统一调用 attachAudioEffects，
+            // 关闭开关时它内部会 releaseEffects 并返回 effects=off，行为一致）。
+            val promotedEffects = attachAudioEffects(opened.recorder)
             recorder = opened.recorder
             activeRecorder = opened.recorder
             prefillSink = probe.samples
@@ -1572,7 +1578,8 @@ internal class MicrophoneUplink(
             diagnostics?.invoke(
                 "Microphone channel promotion: ${oldRate}Hz/${oldChannels}ch -> " +
                     "${opened.rate}Hz/${opened.channels}ch source=${opened.source} peak=${probe.peak} " +
-                    "effects=off prefill=${probe.samples.size}B attempts:$attempts",
+                    "effects=${if (config.aecEnabled) "on" else "off"} $promotedEffects " +
+                    "prefill=${probe.samples.size}B attempts:$attempts",
             )
             return true
         }

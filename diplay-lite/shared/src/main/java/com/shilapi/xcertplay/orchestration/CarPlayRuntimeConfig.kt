@@ -82,6 +82,10 @@ class CarPlayRuntimeConfig(
     // probe/bind/iAP2 任一失败即结束本次有线会话并上报原因，**不回落 TUN**。
     // 退出方式只有用户取消勾选后重连（回到默认用户态 NCM + TUN 路径）。
     val wiredKernelNcmExperiment: Boolean = false,
+    // vc332：有线用户态 lwIP NCM 数据面（默认关，与 wiredKernelNcmExperiment 互斥）。
+    // true 时 WIRED 会话不建 VpnService/TUN：USB CDC-NCM 以太网帧交给用户态 lwIP，
+    // IPv6/NDP/TCP 由 lwIP 处理并经 127.0.0.1 中转给 AirPlay。老车机（内核无 TUN）专用。
+    val userspaceNetworkEnabled: Boolean = false,
     // vc102 USB bootstrap 无线升级（实验）：有线 CSM 建好后不走 NCM/有线控制环，改走
     // 「开热点 + AirPlay 监听 + mDNS + 识别帧 group16+24 + 无线控制环（0x5703 经 USB 隧道）」。
     // Apple 官方「插 USB 弹提醒可无线」流程的配件侧实现；热点参数复用 wirelessHotspotMode 组。

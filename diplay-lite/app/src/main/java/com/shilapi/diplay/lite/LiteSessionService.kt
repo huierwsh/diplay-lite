@@ -35,6 +35,7 @@ import com.shilapi.xcertplay.airplay.AirPlaySessionListener
 import com.shilapi.xcertplay.airplay.CarPlayMediaEngine
 import com.shilapi.xcertplay.airplay.PairingStore
 import com.shilapi.xcertplay.diag.AnchorLog
+import com.shilapi.xcertplay.location.AndroidCarPlayLocationProvider
 import com.shilapi.xcertplay.media.AndroidMediaSink
 import com.shilapi.xcertplay.mfi.LocalMfiAuthenticationClient
 import com.shilapi.xcertplay.orchestration.CarPlayController
@@ -539,7 +540,12 @@ class LiteSessionService : Service() {
             onMediaStall = { this@LiteSessionService.controller?.notifyWirelessMediaStall() },
         )
         // 麦克风上行：RECORD_AUDIO 在 targetSdk19 下安装即授予，原生分支同样按“可用”声明。
-        val engine = CarPlayMediaEngine(sink = sink, microphoneEnabled = true)
+        // vc331 ③：回声消除总开关随连接固化（勾选「关闭回声消除」→ aecEnabled=false）。
+        val engine = CarPlayMediaEngine(
+            sink = sink,
+            microphoneEnabled = true,
+            aecEnabled = config.aecEnabled,
+        )
         mediaSink = sink
         mediaEngine = engine
         // 1.0.11（FE-6 拉伸）：主屏幕流结束时让 UI 把 SurfaceView 恢复铺满（letterbox 复位）。
@@ -560,6 +566,10 @@ class LiteSessionService : Service() {
                         firmwareVersion = "0.1.0",
                         hardwareVersion = "1.0",
                         carPlayUsbInterfaceNumber = 3,
+                        // vc331 ①：两处必须同置位——CRC.locationReportingEnabled 决定是否
+                        // 启动上报，本字段决定 /identify 是否向 iPhone 声明「支持位置消息」；
+                        // 只开一处时 iPhone 不会发 0xFFFA 订阅，功能仍不通。
+                        locationInformationEnabled = config.locationReportingEnabled,
                     ),
                     label = "DiPlay Lite",
                     hostName = "diplay-" + deviceId.replace(":", "").lowercase(),
@@ -603,6 +613,8 @@ class LiteSessionService : Service() {
                     // 2026-11-07：有线实验 —— 内核 cdc_ncm 数据面（设置页勾选，默认关）。
                     // 只改 WIRED 分支行为：不建 TUN/VPN、不抢 NCM 接口；失败即结束会话不回落。
                     wiredKernelNcmExperiment = config.wiredKernelNcmExperiment,
+                    // vc332：用户态 lwIP NCM 数据面（与内核实验互斥，默认关；下次连接生效）。
+                    userspaceNetworkEnabled = config.wiredUserspaceNcmExperiment,
                     // vc167（外置 USB 蓝牙 dongle 第 2 步）：开关透传到控制器建链处。
                     usbBtDongle = config.usbBtDongle,
                     // vc184：外置蓝牙自定义名称透传（写进 dongle HCI 本地名称）。
@@ -611,6 +623,9 @@ class LiteSessionService : Service() {
                     videoVsyncPacing = true,
                     // vc237（VID-234-01 / A1）：视频待渲帧不合并（vc238 默认开）。
                     videoNoCoalesce = config.videoNoCoalesce,
+                    // vc331 ①：位置上报开关（勾选后下次连接生效）。provider 只在开启时构造，
+                    // 未勾选时保持 null（controller 的 require 校验据此安全通过）。
+                    locationReportingEnabled = config.locationReportingEnabled,
                 ),
                 airPlayConfig = AirPlayConfig(
                     // 1.0.17：显示名称可自定义（自定义返回图标页），默认 DiPlay；流向 /info name + Bonjour 服务名。
@@ -623,6 +638,14 @@ class LiteSessionService : Service() {
                         heightPixels = declared.second,
                         fps = fps,
                     ),
+                    // vc331 ②：状态栏位置三选项映射。靠左=默认（不写 viewAreaStatusBarEdge、
+                    // rightHandDrive=false，与 vc330 逐字一致）；靠右=2+右舵；底部=1。
+                    rightHandDrive = config.statusBarEdge == "right",
+                    dockEdge = when (config.statusBarEdge) {
+                        "right" -> 2
+                        "bottom" -> 1
+                        else -> null
+                    },
                     manufacturer = "DiPlay",
                     model = "DiPlay",
                     // M6k24g：CarPlay 主页图标下的应用名（/info 的 oemIconLabel）。默认值是
@@ -653,6 +676,13 @@ class LiteSessionService : Service() {
                 pairings = createPairingStore(),
                 listener = sessionListener,
                 media = engine,
+                // vc331 ①：位置上报 provider。仅勾选时才构造（未勾选保持 null，零行为变化）；
+                // start/stop 由现有 control client 的订阅流程驱动，不新增调度点。
+                locationProvider = if (config.locationReportingEnabled) {
+                    AndroidCarPlayLocationProvider(this)
+                } else {
+                    null
+                },
                 reportStatus = ::onStatus,
                 // U4 USB 有线：Lockdown 配对记录持久化（重启后免重新信任；无线模式不消费）。
                 loadPairRecord = { loadLockdownPairRecord() },

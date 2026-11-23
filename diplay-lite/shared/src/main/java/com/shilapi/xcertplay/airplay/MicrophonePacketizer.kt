@@ -16,6 +16,11 @@ data class MicrophoneConfig(
     val bitrate: Int? = null,
     /** 1.0.12 验证改动：上行 socket 显式绑定会话源地址，避免多网卡时 mic 包走错接口。 */
     val bindAddress: InetAddress? = null,
+    /**
+     * vc331 ③：回声消除总开关（true=挂载平台 AEC/NS，默认；false=用户勾选「关闭回声消除」）。
+     * 由设置页持久化，连接时固化进本配置，四个挂载点统一按它决定挂不挂效果。
+     */
+    val aecEnabled: Boolean = true,
 ) {
     val samplesPerPacket: Int
         get() = if (codec == AudioCodecKind.OPUS) {

@@ -111,6 +111,123 @@ object EthernetIpv6Codec {
         return result
     }
 
+    /**
+     * vc332：用户态 lwIP NCM 需要自己构造 NDP 应答（lwIP 内无真实网卡，且我方 ULA
+     * 地址不在内核 NDP 表里）。以下解析/构造逻辑与竞品 STABLE-2_1_3 实现一致。
+     */
+    data class ParsedNeighborSolicitation(
+        val sourceIp: ByteArray,
+        val targetIp: ByteArray,
+        val sourceMac: ByteArray?,
+    )
+
+    /** Parses an ICMPv6 Neighbor Solicitation from [packet] starting at [offset]; null otherwise. */
+    fun parseNeighborSolicitation(
+        packet: ByteArray,
+        offset: Int,
+        length: Int,
+    ): ParsedNeighborSolicitation? {
+        if (length < ICMPV6_NS_MIN_BYTES || packet.size < offset + length) return null
+        if (((packet[offset].toInt() ushr 4) and 0x0f) != 6) return null
+        if ((packet[offset + IPV6_NEXT_HEADER_OFFSET].toInt() and 0xff) != ICMPV6_NEXT_HEADER) return null
+        if ((packet[offset + IPV6_HEADER_BYTES].toInt() and 0xff) != ICMPV6_NEIGHBOR_SOLICITATION) return null
+
+        val sourceIp = packet.copyOfRange(offset + IPV6_SOURCE_OFFSET, offset + IPV6_SOURCE_OFFSET + 16)
+        val targetOffset = offset + IPV6_HEADER_BYTES + 8
+        val targetIp = packet.copyOfRange(targetOffset, targetOffset + 16)
+
+        var sourceMac: ByteArray? = null
+        var optOffset = offset + IPV6_HEADER_BYTES + ICMPV6_NS_BYTES
+        val endOffset = offset + length
+        while (optOffset + 2 <= endOffset) {
+            val optType = packet[optOffset].toInt() and 0xff
+            val optLen = (packet[optOffset + 1].toInt() and 0xff) * 8
+            if (optLen <= 0 || optOffset + optLen > endOffset) break
+            if (optType == 1 && optLen >= 8 && optOffset + 2 + MAC_BYTES <= endOffset) {
+                sourceMac = packet.copyOfRange(optOffset + 2, optOffset + 2 + MAC_BYTES)
+                break
+            }
+            optOffset += optLen
+        }
+
+        return ParsedNeighborSolicitation(sourceIp, targetIp, sourceMac)
+    }
+
+    /** Builds an Ethernet II frame carrying an ICMPv6 Neighbor Advertisement (RFC 4861 §4.4). */
+    fun buildNeighborAdvertisement(
+        hostMac: ByteArray,
+        peerMac: ByteArray,
+        hostIpv6: ByteArray,
+        peerIpv6: ByteArray,
+        solicited: Boolean = true,
+        isRouter: Boolean = false,
+    ): ByteArray {
+        require(hostMac.size == MAC_BYTES) { "hostMac must be $MAC_BYTES bytes" }
+        require(peerMac.size == MAC_BYTES) { "peerMac must be $MAC_BYTES bytes" }
+        require(hostIpv6.size == 16) { "hostIpv6 must be 16 bytes" }
+        require(peerIpv6.size == 16) { "peerIpv6 must be 16 bytes" }
+
+        val icmpPayloadBytes = 32
+        val ipv6 = ByteArray(IPV6_HEADER_BYTES + icmpPayloadBytes)
+        ipv6[0] = 0x60.toByte()
+        putU16(ipv6, IPV6_PAYLOAD_LENGTH_OFFSET, icmpPayloadBytes)
+        ipv6[IPV6_NEXT_HEADER_OFFSET] = ICMPV6_NEXT_HEADER.toByte()
+        ipv6[7] = 255.toByte()
+        hostIpv6.copyInto(ipv6, IPV6_SOURCE_OFFSET)
+        peerIpv6.copyInto(ipv6, IPV6_DESTINATION_OFFSET)
+
+        val icmpOffset = IPV6_HEADER_BYTES
+        ipv6[icmpOffset] = ICMPV6_NEIGHBOR_ADVERTISEMENT.toByte()
+        ipv6[icmpOffset + 1] = 0
+        // Flags: R=0x80, S=0x40, O=0x20；solicited 置 S+O，unsolicited 只置 O。
+        ipv6[icmpOffset + 4] = ((if (solicited) 0x60 else 0x20) or (if (isRouter) 0x80 else 0)).toByte()
+        hostIpv6.copyInto(ipv6, icmpOffset + 8)
+
+        ipv6[icmpOffset + 24] = ICMPV6_TARGET_LINK_LAYER_OPTION.toByte()
+        ipv6[icmpOffset + 25] = 1
+        hostMac.copyInto(ipv6, icmpOffset + 26)
+
+        writeIcmpv6Checksum(ipv6)
+        return build(hostMac, peerMac, ipv6)
+    }
+
+    /** Builds an Ethernet II frame carrying an ICMPv6 Router Advertisement (RFC 4861 §4.2). */
+    fun buildRouterAdvertisement(
+        hostMac: ByteArray,
+        peerMac: ByteArray,
+        hostIpv6: ByteArray,
+        peerIpv6: ByteArray,
+        routerLifetimeSec: Int = 1800,
+    ): ByteArray {
+        require(hostMac.size == MAC_BYTES) { "hostMac must be $MAC_BYTES bytes" }
+        require(peerMac.size == MAC_BYTES) { "peerMac must be $MAC_BYTES bytes" }
+        require(hostIpv6.size == 16) { "hostIpv6 must be 16 bytes" }
+        require(peerIpv6.size == 16) { "peerIpv6 must be 16 bytes" }
+
+        val icmpPayloadBytes = 24
+        val ipv6 = ByteArray(IPV6_HEADER_BYTES + icmpPayloadBytes)
+        ipv6[0] = 0x60.toByte()
+        putU16(ipv6, IPV6_PAYLOAD_LENGTH_OFFSET, icmpPayloadBytes)
+        ipv6[IPV6_NEXT_HEADER_OFFSET] = ICMPV6_NEXT_HEADER.toByte()
+        ipv6[7] = 255.toByte()
+        hostIpv6.copyInto(ipv6, IPV6_SOURCE_OFFSET)
+        peerIpv6.copyInto(ipv6, IPV6_DESTINATION_OFFSET)
+
+        val icmpOffset = IPV6_HEADER_BYTES
+        ipv6[icmpOffset] = ICMPV6_ROUTER_ADVERTISEMENT.toByte()
+        ipv6[icmpOffset + 1] = 0
+        ipv6[icmpOffset + 4] = 64.toByte()
+        ipv6[icmpOffset + 5] = 0
+        putU16(ipv6, icmpOffset + 6, routerLifetimeSec)
+
+        ipv6[icmpOffset + 16] = 1
+        ipv6[icmpOffset + 17] = 1
+        hostMac.copyInto(ipv6, icmpOffset + 18)
+
+        writeIcmpv6Checksum(ipv6)
+        return build(hostMac, peerMac, ipv6)
+    }
+
     private fun writeIcmpv6Checksum(ipv6: ByteArray) {
         val payloadBytes = readU16(ipv6, IPV6_PAYLOAD_LENGTH_OFFSET)
         ipv6[IPV6_HEADER_BYTES + 2] = 0
@@ -150,7 +267,12 @@ object EthernetIpv6Codec {
     private const val IPV6_SOURCE_OFFSET = 8
     private const val IPV6_DESTINATION_OFFSET = 24
     private const val ICMPV6_NEXT_HEADER = 58
+    const val ICMPV6_ROUTER_SOLICITATION = 133
+    const val ICMPV6_ROUTER_ADVERTISEMENT = 134
+    private const val ICMPV6_NEIGHBOR_SOLICITATION = 135
     private const val ICMPV6_NEIGHBOR_ADVERTISEMENT = 136
+    private const val ICMPV6_NS_BYTES = 24
+    private const val ICMPV6_NS_MIN_BYTES = IPV6_HEADER_BYTES + ICMPV6_NS_BYTES
     private const val ICMPV6_NA_BYTES = 24
     private const val ICMPV6_NA_MIN_BYTES = IPV6_HEADER_BYTES + ICMPV6_NA_BYTES
     private const val ICMPV6_TARGET_LINK_LAYER_OPTION = 2
