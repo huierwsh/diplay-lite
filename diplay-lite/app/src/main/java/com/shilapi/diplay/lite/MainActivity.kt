@@ -326,6 +326,26 @@ class MainActivity : Activity() {
         if (intent?.getBooleanExtra(EXTRA_AUTOSTART, false) == true) {
             beginAutostartWait()
         }
+        // vc333（域②·修④·自启体检，BOOT-333-03）：一次性提示「疑似 BOOT_COMPLETED 被拦截」。
+        // 可判代理：本轮拉起**不带** EXTRA_AUTOSTART（BootReceiver 拉主页必带，缺失即未走自启链）
+        // + 用户勾了开机自启 + 距上次前台存活 >8h（近似冷开）。纯引导：不拉主页、不点火热点/
+        // 蓝牙、不动 autostartPoll、不改任何启动行为；SP 一次性标记，只弹一次。
+        if (intent?.getBooleanExtra(EXTRA_AUTOSTART, false) != true) {
+            val config = LiteConfig.load(this)
+            if (config.bootAutostart &&
+                System.currentTimeMillis() - LiteConfig.lastAliveAt(this) > AUTOSTART_HEALTH_GAP_MS &&
+                !LiteConfig.autostartHintShown(this)
+            ) {
+                AppDialog.Builder(this)
+                    .setTitle("开机自启检测")
+                    .setMessage("检测到开机自启可能被系统拦截，请在系统「自启动管理」中允许 DiPlay，或手动打开热点/蓝牙后重试。")
+                    .setPositiveButton("知道了")
+                    .setCancelable(true)
+                    .show()
+                LiteLog.log("ui", "自启体检提示：疑似 BOOT_COMPLETED 被拦截（一次性）")
+                LiteConfig.markAutostartHintShown(this)
+            }
+        }
         // 1.0.11（FE-6 拉伸）：解码器实际输出尺寸 ≠ 面板尺寸时等比 letterbox，不硬拉伸。
         LiteVideoBridge.setVideoSizeListener { width, height ->
             runOnUiThread { applyVideoFit(width, height) }
@@ -560,6 +580,8 @@ class MainActivity : Activity() {
 
     override fun onStop() {
         super.onStop()
+        // vc333（域②·修④）：记录最后前台存活时刻，供「自启体检」8h 冷开近似判定。
+        LiteConfig.touchLastAliveAt(this)
         // vc247（V12）：切后台/被覆盖 —— 配对页若开着，必须落关窗（不能只靠 dismiss 回调）。
         ExternalBtPairingDialog.onHostBackgrounded()
     }
@@ -2812,6 +2834,9 @@ class MainActivity : Activity() {
         // UI 层自有 prefs：只记"本轮会话通道"，不触碰 LiteConfig 逻辑字段。
         private const val SESSION_PREFS = "diplay_lite_ui"
         private const val SESSION_CHANNEL_KEY = "session_channel"
+        // vc333（域②·修④·自启体检）：距上次前台存活超过 8h 视为近似冷开（约判依据，
+        // 主页读不到 [boot] 日志行，用 EXTRA_AUTOSTART 缺失 + 8h 间隔近似）。
+        const val AUTOSTART_HEALTH_GAP_MS = 8L * 60 * 60 * 1000
         // U4 USB 有线：VpnService 授权回调码 + Apple USB 厂商 ID（与 IphoneUsbMatcher 一致）。
         private const val REQUEST_VPN_PERMISSION = 7001
         // M6k25：CarIconPage 图库选择回调码（原 CarIconActivity.REQ_PICK_IMAGE=4301）。

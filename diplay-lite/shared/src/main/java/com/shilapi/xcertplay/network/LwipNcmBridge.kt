@@ -373,11 +373,14 @@ class LwipNcmBridge(
             val frame = EthernetIpv6Codec.buildRouterAdvertisement(
                 hostMac = hostMac,
                 peerMac = dstMac,
-                hostIpv6 = hostLinkLocalBytes,
+                // vc333（域①）：RA 源必须为 link-local（RFC 4861）。native netif 实际持有
+                // fe80::1（lwip_ncm_relay.c:678-683），fd00::2 是 ULA 不合规；fe80::2 仅内核
+                // TUN 网卡持有，用户态 netif 没有，照抄内核样板会造出本机不存在的源。
+                hostIpv6 = fe80_1_Bytes,
                 peerIpv6 = dstIp,
             )
             enqueueTxFrame(frame, tag = "ra")
-            val raMsg = "ncm queued Router Advertisement for $hostLinkLocal to ${dstMac.macString()}"
+            val raMsg = "ncm queued Router Advertisement src=fe80::1 pio=fd00::/64 lifetime=0 for $dstIp to ${dstMac.macString()}"
             Log.i(TAG, raMsg)
             runCatching { onDebugLog(raMsg) }
         } catch (error: Exception) {
