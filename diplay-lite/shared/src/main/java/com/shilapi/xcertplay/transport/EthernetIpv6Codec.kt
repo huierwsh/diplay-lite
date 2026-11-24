@@ -197,14 +197,17 @@ object EthernetIpv6Codec {
         peerMac: ByteArray,
         hostIpv6: ByteArray,
         peerIpv6: ByteArray,
-        routerLifetimeSec: Int = 1800,
+        routerLifetimeSec: Int = 0,
     ): ByteArray {
         require(hostMac.size == MAC_BYTES) { "hostMac must be $MAC_BYTES bytes" }
         require(peerMac.size == MAC_BYTES) { "peerMac must be $MAC_BYTES bytes" }
         require(hostIpv6.size == 16) { "hostIpv6 must be 16 bytes" }
         require(peerIpv6.size == 16) { "peerIpv6 must be 16 bytes" }
 
-        val icmpPayloadBytes = 24
+        // vc333（域①·修订甲案）：RA 头 16B + SLLA 8B + PIO 32B = 56B。PIO 字节布局照抄
+        // 内核样板 WiredMdnsResponder.buildRa()（只读复用）：iPhone 需 PIO 才能把
+        // fd00::/64 当 on-link + autonomous 前缀自动配地址；lifetime=0 表示不再当默认路由。
+        val icmpPayloadBytes = 56
         val ipv6 = ByteArray(IPV6_HEADER_BYTES + icmpPayloadBytes)
         ipv6[0] = 0x60.toByte()
         putU16(ipv6, IPV6_PAYLOAD_LENGTH_OFFSET, icmpPayloadBytes)
@@ -220,9 +223,21 @@ object EthernetIpv6Codec {
         ipv6[icmpOffset + 5] = 0
         putU16(ipv6, icmpOffset + 6, routerLifetimeSec)
 
+        // SLLA option（保留：iPhone NDP 仍需链路层地址）
         ipv6[icmpOffset + 16] = 1
         ipv6[icmpOffset + 17] = 1
         hostMac.copyInto(ipv6, icmpOffset + 18)
+
+        // PIO option（type=3, len=4×8B=32B），起于 icmpOffset+24
+        val pioOffset = icmpOffset + 24
+        ipv6[pioOffset] = 3
+        ipv6[pioOffset + 1] = 4
+        ipv6[pioOffset + 2] = 64 // prefix length = /64
+        ipv6[pioOffset + 3] = 0xC0.toByte() // flags: L=1 (on-link) + A=1 (autonomous)
+        putU32(ipv6, pioOffset + 4, 86400) // valid lifetime
+        putU32(ipv6, pioOffset + 8, 14400) // preferred lifetime
+        // +12..+15 reserved 保持 0
+        hostIpv6.copyInto(ipv6, pioOffset + 16) // prefix：与内核样板同构，用全 16B
 
         writeIcmpv6Checksum(ipv6)
         return build(hostMac, peerMac, ipv6)
@@ -256,6 +271,13 @@ object EthernetIpv6Codec {
     private fun putU16(target: ByteArray, offset: Int, value: Int) {
         target[offset] = (value ushr 8).toByte()
         target[offset + 1] = value.toByte()
+    }
+
+    private fun putU32(target: ByteArray, offset: Int, value: Int) {
+        target[offset] = (value ushr 24).toByte()
+        target[offset + 1] = (value ushr 16).toByte()
+        target[offset + 2] = (value ushr 8).toByte()
+        target[offset + 3] = value.toByte()
     }
 
     private fun readU16(source: ByteArray, offset: Int): Int =

@@ -49,15 +49,19 @@ class BootReceiver : BroadcastReceiver() {
                     )
                     LiteLog.log("boot", "开机自启：拉起主页（自启等待弹窗由主页接管）")
                 }
+                // vc333（BOOT-333-02）：热点自启提到蓝牙复位之前——热点是连接的前置，
+                // 蓝牙复位只是半死态防御；原顺序蓝牙最坏 38s 占掉 60s deadline 余量。
+                // 两段内部逻辑不变，仅调整执行序。
+                LiteLog.log("boot", "热点自启先于蓝牙复位执行（BOOT-333-02）")
+                // STA/AP 互斥：勾了热点自启时热点流程会先关 Wi-Fi，Wi-Fi 自启让位。
+                if (config.bootAutoWifi && !config.bootAutoHotspot) ensureWifiOn(context)
+                if (config.bootAutoHotspot) ensureHotspotOn(context)
                 // vc318（BT-302-01）：上电后蓝牙栈可能处于「SDP 可见但 RFCOMM 全灭」半死态
                 //（C8815 六轮实证：与谁拉蓝牙无关、66 分钟不自愈、复位必愈）。
                 // vc319（BOOT-318-01）：改为**仅勾选自启蓝牙时**才复位——不勾时蓝牙交给系统恢复，
                 // Lite 一律不碰（避免把本来正常的用户蓝牙打进 disable→enable 重建流程）；
                 // 同时迟到的 BOOT_COMPLETED（T3 实测比出画晚 52s）也不会再触发复位打死实时链路。
                 if (config.bootAutoBluetooth) ensureBluetoothReady(config.bootAutoBluetooth)
-                // STA/AP 互斥：勾了热点自启时热点流程会先关 Wi-Fi，Wi-Fi 自启让位。
-                if (config.bootAutoWifi && !config.bootAutoHotspot) ensureWifiOn(context)
-                if (config.bootAutoHotspot) ensureHotspotOn(context)
                 LiteLog.log("boot", "开机自启流程完成")
             } catch (error: Throwable) {
                 LiteLog.log("boot", "开机自启流程失败: ${error.boundedTrace()}")
@@ -214,33 +218,76 @@ class BootReceiver : BroadcastReceiver() {
             LiteLog.log(tag, "热点已开启")
             return true
         }
-        // STA/AP 模式互斥：先关 Wi-Fi 再起 AP
+        // vc333（门④）：2 次重试。tryStartAp 含「关 Wi-Fi → STA 停稳轮询 → 反射起 AP → 轮询就绪」
+        // 整段，第2次重试前重新关 Wi-Fi（部分 ROM 是瞬时 busy，不是硬策略）。
+        // 两次之间不 pm clear、不重启服务。
+        val started = tryStartAp(wifi, 1, tag, readyWaitMs)
+        if (started) return true
+        LiteLog.log(tag, "热点第1次未成功，重试一次")
+        val started2 = tryStartAp(wifi, 2, tag, readyWaitMs)
+        if (!started2) {
+            LiteLog.log(tag, "热点自启结果=timeout(第2次) AP state=${wifiApState(wifi)}")
+        }
+        return started2
+    }
+
+    /**
+     * 「关 Wi-Fi → STA 停稳轮询 → 反射 setWifiApEnabled → 轮询就绪」整段（vc333 门④）。
+     * - STA 停稳轮询：上限 3000ms、步长 100ms，替代固定 sleep(800)——开机瞬间 Wi-Fi 若在扫描/
+     *   连接，800ms 不够停稳，是「有时行有时不行」的典型来源。超时不停（stillOn=true 也继续试 AP）。
+     * - [attempt] 取 1/2，所有日志带 `第N次`；[tag]/[readyWaitMs] 沿用本地 vc317L 拆参，
+     *   连接前自检用 tag=connect、上限 6s。返回 AP 是否就绪。
+     */
+    private fun tryStartAp(wifi: WifiManager, attempt: Int, tag: String, readyWaitMs: Int): Boolean {
+        // STA/AP 模式互斥：先关 Wi-Fi 再起 AP（重试时也重新关一次）
         try {
-            WifiManager::class.java
-                .getMethod("setWifiEnabled", Boolean::class.javaPrimitiveType)
-                .invoke(wifi, false)
+            var staWaited = 0
+            if (wifi.isWifiEnabled) {
+                WifiManager::class.java
+                    .getMethod("setWifiEnabled", Boolean::class.javaPrimitiveType)
+                    .invoke(wifi, false)
+            }
+            while (staWaited < 3_000 && wifi.isWifiEnabled) {
+                Thread.sleep(100)
+                staWaited += 100
+            }
+            LiteLog.log(tag, "STA 停稳轮询(第${attempt}次) waited=${staWaited}ms stillOn=${wifi.isWifiEnabled}")
         } catch (error: Throwable) {
-            LiteLog.log(tag, "关闭 Wi-Fi 失败（${error.javaClass.name}）: ${error.message}")
+            LiteLog.log(tag, "STA 停稳轮询异常(第${attempt}次)（${error.javaClass.name}）: ${error.message}")
         }
-        try {
-            Thread.sleep(800)
-        } catch (_: InterruptedException) {
-        }
-        val started = try {
-            WifiManager::class.java
+        return try {
+            val accepted = WifiManager::class.java
                 .getMethod("setWifiApEnabled", WifiConfiguration::class.java, Boolean::class.javaPrimitiveType)
                 .invoke(wifi, null, true) as? Boolean ?: false
+            if (accepted) {
+                LiteLog.log(tag, "热点自启 setWifiApEnabled=true(第${attempt}次)")
+                // vc303（BOOT-300-01）：setWifiApEnabled 返回 true 不代表 AP 已起——轮询 AP state。
+                waitApReady(wifi, attempt, tag, readyWaitMs)
+            } else {
+                // vc333（门②）：反射返回 false（非异常）单独记档，与异常三档分开。
+                LiteLog.log(tag, "归因=返回false(第${attempt}次) AP state=${wifiApState(wifi)}")
+                false
+            }
         } catch (error: Throwable) {
             // vc303：显式捕获并把类名记进日志（NoSuchMethodError 是 Error，runCatching 会吞成 false）。
-            LiteLog.log(tag, "setWifiApEnabled 调用异常（${error.javaClass.name}）: ${error.message}")
+            // vc333（门③）：归因分档。
+            when {
+                error is NoSuchMethodException ->
+                    LiteLog.log(tag, "归因=方法不存在(第${attempt}次) ${error.javaClass.name}: ${error.message}")
+                error is java.lang.reflect.InvocationTargetException && error.cause is SecurityException ->
+                    LiteLog.log(tag, "归因=被拒(第${attempt}次) ${error.javaClass.name} cause=SecurityException: ${error.cause?.message}")
+                else ->
+                    LiteLog.log(
+                        tag,
+                        "归因=其他(第${attempt}次) ${error.javaClass.name} cause=${error.cause?.javaClass?.name ?: "无"}: ${error.message}",
+                    )
+            }
             false
         }
-        if (!started) {
-            LiteLog.log(tag, "热点自启被拒绝 setWifiApEnabled=false AP state=${wifiApState(wifi)}")
-            return wifiApState(wifi) == 13
-        }
-        // vc303（BOOT-300-01）：setWifiApEnabled 返回 true 不代表 AP 已起——轮询 AP state，
-        // 把「已执行但失败」与「已执行且成功」区分开（原实现只调一次、不校验结果）。
+    }
+
+    /** 轮询等 AP 真就绪（state=13），上限 [readyWaitMs]（vc303 BOOT-300-01 语义，追加第N次标记）。 */
+    private fun waitApReady(wifi: WifiManager, attempt: Int, tag: String, readyWaitMs: Int): Boolean {
         var waited = 0
         var state = wifiApState(wifi)
         while (waited < readyWaitMs && state != 13) {
@@ -254,7 +301,7 @@ class BootReceiver : BroadcastReceiver() {
         }
         LiteLog.log(
             tag,
-            "热点自启结果=${if (state == 13) "ready" else "timeout"} AP state=$state waited=${waited}ms",
+            "热点自启结果=${if (state == 13) "ready" else "timeout"}(第${attempt}次) AP state=$state waited=${waited}ms",
         )
         return state == 13
     }

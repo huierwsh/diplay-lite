@@ -136,6 +136,25 @@ data class LiteConfig(
     companion object {
         private const val PREFS = "diplay_lite"
 
+        // vc333（域②·修④·自启体检）：2 个独立 key——「上次存活时间戳」判 8h 冷开近似，
+        // 「体检提示已展示」保证一次性。
+        fun lastAliveAt(context: Context): Long =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong("autostart_last_alive_ms", 0L)
+
+        /** 在 MainActivity.onStop 写入：App 退到后台/被杀前的最后存活时刻。 */
+        fun touchLastAliveAt(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putLong("autostart_last_alive_ms", System.currentTimeMillis()).apply()
+        }
+
+        fun autostartHintShown(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("autostart_health_hint_shown", false)
+
+        fun markAutostartHintShown(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putBoolean("autostart_health_hint_shown", true).apply()
+        }
+
         // 1.1.3（bt_audio 试验）：单独更新 /info 变体（SettingsPage 长按切换入口，立即落盘）。
         fun setBtAudioInfoVariant(context: Context, variant: String) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
