@@ -351,7 +351,11 @@ class AndroidMediaSink(
         }
     }
 
+    /** vc332L4：type → audioType 的记忆（TEARDOWN 回调里只给 type，没有 format）。 */
+    private val audioTypeByStreamType = java.util.concurrent.ConcurrentHashMap<Int, String>()
+
     override fun onAudioStarted(type: Int, format: AudioFormat, firstSample: Int) {
+        audioTypeByStreamType[type] = format.audioType
         noteAudioStreamType(type, format.audioType)
         audioRenderer(type, format).start()
         if (format.audioType == "media") onMediaPlaybackStarted?.invoke()
@@ -371,6 +375,8 @@ class AndroidMediaSink(
     }
 
     override fun onAudioStopped(type: Int) {
+        // vc332L4：媒体流被 TEARDOWN = 明确的「音乐停了」，交给 MediaPulse 加速判停。
+        if (audioTypeByStreamType.remove(type) == "media") MediaPulse.onStreamClosed()
         audioRenderers.remove(type)?.close()
     }
 

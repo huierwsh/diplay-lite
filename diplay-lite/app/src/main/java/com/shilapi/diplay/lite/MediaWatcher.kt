@@ -37,10 +37,18 @@ object MediaWatcher {
     private const val MEDIA_GAP_MS = 1_500L
     /** 本地 MUSIC 流需要连续为真的时长（过滤瞬时起流）。 */
     private const val LOCAL_SUSTAIN_MS = 8_000L
-    /** 音乐停止后多久回收音机（留出切歌/短暂暂停的缓冲）。 */
-    private const val RADIO_DELAY_MS = 5_000L
+    /**
+     * vc332L4：判停静默阈值（原先直接复用 RADIO_DELAY_MS=5s，等于 5s 判停 + 5s 延迟，
+     * 实测从最后一包到收音机起来要 10s）。拆开后：静默 2.5s 判停（切歌空档通常 <1s）。
+     */
+    private const val STOP_GAP_MS = 2_500L
+    /** 判停后多久回收音机（留一小段缓冲，期间若音乐又起会放弃）。 */
+    private const val RADIO_DELAY_MS = 2_000L
     /** 切到目标页后多久把 DiPlay 抢回前台（给目标页足够时间完成 onCreate 与音频输出）。 */
     private const val RETURN_DELAY_MS = 900L
+    /** vc332L2：页面扫描未完成时，回收音机的重试次数与间隔。 */
+    private const val STOP_RETRY_MAX = 3
+    private const val STOP_RETRY_DELAY_MS = 1_000L
 
     /** A2DP 播放状态广播（AOSP 常量，API11+；本机不上报，留作其它 ROM 的加速信号）。 */
     private const val ACTION_A2DP_PLAYING = "android.bluetooth.a2dp.profile.action.PLAYING_STATE_CHANGED"
@@ -53,6 +61,8 @@ object MediaWatcher {
     private const val SOURCE_A2DP = "a2dp"
 
     private val handler = Handler(Looper.getMainLooper())
+    /** vc332L2：各来源的停止重试计数（扫描未完成时用）。 */
+    private val stopRetries = HashMap<String, Int>()
     private var receiver: BroadcastReceiver? = null
     private var appContext: Context? = null
     private var pollRunnable: Runnable? = null
@@ -95,6 +105,10 @@ object MediaWatcher {
             app.registerReceiver(r, filter)
             receiver = r
             LiteLog.log(TAG, "媒体监听已启动（CarPlay 媒体流 + 车机 MUSIC 流 + A2DP 广播）")
+            // vc332L2：启动即预热页面扫描。原先懒到第一次「音乐开始/停止」才扫，
+            // 而扫描在线程里、当次 resolve 直接拿到 null ⇒ 首轮事件被吞（vc332.001 日志实证
+            // 17:09:30「未识别到收音机页，跳过」，226ms 后扫描才完成）。
+            MediaPages.prewarm(context)
         } catch (error: Throwable) {
             LiteLog.log(TAG, "媒体监听注册失败: ${error.javaClass.name}: ${error.message}")
             return
@@ -141,8 +155,8 @@ object MediaWatcher {
             return
         }
         if (source == SOURCE_CARPLAY) {
-            // 留 RADIO_DELAY_MS 的缓冲：切歌/短暂暂停常有 1~2 秒空档。
-            if (MediaPulse.silenceMs() >= RADIO_DELAY_MS) {
+            // 判停：静默超过 STOP_GAP_MS，或 iPhone 已 TEARDOWN 掉媒体流（显式信号，直接算停）。
+            if (MediaPulse.silenceMs() >= STOP_GAP_MS || MediaPulse.closedMs() < STOP_GAP_MS) {
                 source = SOURCE_NONE
                 onMusicStopped(SOURCE_CARPLAY)
             }
@@ -265,9 +279,19 @@ object MediaWatcher {
                 return@postDelayed
             }
             val target = resolveRadio(ctx) ?: run {
-                LiteLog.log(TAG, "音乐停止（$from）→ 未识别到收音机页，跳过")
+                // vc332L2：扫描可能仍在后台线程跑（首轮事件早于扫描完成）。此时不是「找不到」，
+                // 而是「还没扫完」——延迟重试，别把这次停止丢掉。
+                val tries = stopRetries.getOrPut(from) { 0 } + 1
+                stopRetries[from] = tries
+                if (!MediaPages.isReady() && tries <= STOP_RETRY_MAX) {
+                    LiteLog.log(TAG, "音乐停止（$from）→ 页面扫描未完成，1 秒后重试（$tries/$STOP_RETRY_MAX）")
+                    onMusicStoppedRetry(from)
+                } else {
+                    LiteLog.log(TAG, "音乐停止（$from）→ 未识别到收音机页，跳过")
+                }
                 return@postDelayed
             }
+            stopRetries.remove(from)
             if (isForeground(ctx, target)) {
                 LiteLog.log(TAG, "音乐停止（$from）→ 收音机已在前台，不重复拉起")
                 return@postDelayed
@@ -353,21 +377,82 @@ object MediaWatcher {
         }
     }
 
+    /** vc332L2：扫描未完成导致 resolve 落空时的延迟重试（复用 5 秒延迟那次判定）。 */
+    private fun onMusicStoppedRetry(from: String) {
+        handler.postDelayed({
+            val ctx = appContext ?: return@postDelayed
+            val config = LiteConfig.load(ctx)
+            if (!config.radioOnMusicStop) return@postDelayed
+            if (mediaLikelyPlaying(ctx)) {
+                stopRetries.remove(from)
+                LiteLog.log(TAG, "等待期内音乐又开始了，放弃回收音机")
+                return@postDelayed
+            }
+            val target = resolveRadio(ctx)
+            if (target == null) {
+                val tries = (stopRetries[from] ?: 0) + 1
+                stopRetries[from] = tries
+                if (!MediaPages.isReady() && tries <= STOP_RETRY_MAX) {
+                    LiteLog.log(TAG, "音乐停止（$from）→ 页面扫描仍未完成，再等 1 秒（$tries/$STOP_RETRY_MAX）")
+                    onMusicStoppedRetry(from)
+                } else {
+                    stopRetries.remove(from)
+                    LiteLog.log(TAG, "音乐停止（$from）→ 未识别到收音机页，跳过")
+                }
+                return@postDelayed
+            }
+            stopRetries.remove(from)
+            if (isForeground(ctx, target)) {
+                LiteLog.log(TAG, "音乐停止（$from）→ 收音机已在前台，不重复拉起")
+                return@postDelayed
+            }
+            if (!selfInForeground(ctx) && !radioInForeground(ctx)) {
+                LiteLog.log(TAG, "音乐停止（$from）→ DiPlay 与收音机都不在前台，跳过自动切页")
+                return@postDelayed
+            }
+            launch(ctx, target, "音乐停止（$from）自动回到收音机")
+        }, STOP_RETRY_DELAY_MS)
+    }
+
     // ---------- 目标页面解析 ----------
 
     private fun resolveBtMusic(context: Context, config: LiteConfig): ComponentName? {
-        BtMusicLauncher.parse(config.btMusicComponent)?.let { return it }
+        // vc332L3（用户 2026-11-23 澄清）：已存配置视为用户的有效选择，**不**被自动识别覆盖。
+        // 依据：他在车机上实测「每次拉起音乐都是对的」，说明 `bt_music_component`
+        // 指向的 `com.ts.main.Media.SDMainActivity`（带蓝牙音源的音乐页）就是他要的那一页；
+        // 上一版把它判成脏值并强行改成 BtMusicActivity，会把他认可的页面换掉。
+        // 唯一例外：该组件已解析不到（应用升级/改名/卸载），此时回落自动识别。
+        val saved = BtMusicLauncher.parse(config.btMusicComponent)
+        if (saved != null && resolvable(context, saved)) {
+            LiteLog.log(TAG, "使用已存蓝牙音乐页 component=${BtMusicLauncher.flatten(saved)}（未被自动识别覆盖）")
+            return saved
+        }
+        if (saved != null) {
+            LiteLog.log(TAG, "已存蓝牙音乐页已不可解析 component=${BtMusicLauncher.flatten(saved)}，改走自动识别")
+        }
         val found = MediaPages.btMusic(context)
         if (found != null) LiteLog.log(TAG, "自动识别蓝牙音乐页 component=${BtMusicLauncher.flatten(found)}")
         return found
     }
 
+    /** 该组件在当前系统里还能解析到（用于判定已存配置是否已失效）。 */
+    private fun resolvable(context: Context, target: ComponentName): Boolean = try {
+        context.packageManager.resolveActivity(Intent().setComponent(target), 0) != null
+    } catch (_: Throwable) {
+        false
+    }
+
     private fun resolveRadio(context: Context): ComponentName? {
         val config = LiteConfig.load(context)
-        BtMusicLauncher.parse(config.radioComponent)?.let { return it }
+        // vc332L2：同样改成自动识别优先（与蓝牙音乐页保持一致，避免旧键值再次把目标拉错）。
         val found = MediaPages.radio(context)
-        if (found != null) LiteLog.log(TAG, "自动识别收音机页 component=${BtMusicLauncher.flatten(found)}")
-        return found
+        if (found != null) {
+            if (!config.radioComponent.isNullOrEmpty()) {
+                LiteLog.log(TAG, "收音机页按自动识别结果执行 component=${BtMusicLauncher.flatten(found)}")
+            }
+            return found
+        }
+        return BtMusicLauncher.parse(config.radioComponent)
     }
 }
 
@@ -387,6 +472,16 @@ object MediaPages {
     private var cachedBtMusic: ComponentName? = null
     private var cachedRadio: ComponentName? = null
     private var scanned = false
+    /** vc332L2：扫描线程是否已跑完（供调用方区分「还没扫完」与「确实没找到」）。 */
+    @Volatile
+    private var finished = false
+
+    /** vc332L2：启动时预热，别把首轮事件压在扫描线程后面。 */
+    fun prewarm(context: Context) {
+        ensureScanned(context)
+    }
+
+    fun isReady(): Boolean = finished
 
     @Synchronized
     fun btMusic(context: Context): ComponentName? {
@@ -402,6 +497,7 @@ object MediaPages {
 
     fun forget() {
         scanned = false
+        finished = false
         cachedBtMusic = null
         cachedRadio = null
     }
@@ -449,6 +545,8 @@ object MediaPages {
                 )
             } catch (error: Throwable) {
                 LiteLog.log("btaudio", "页面扫描异常: ${error.javaClass.name}: ${error.message}")
+            } finally {
+                finished = true
             }
         }.start()
     }

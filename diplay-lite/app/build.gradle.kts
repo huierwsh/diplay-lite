@@ -30,9 +30,9 @@ android {
         // 构建标识：T15 曾因 versionName 恒为 0.1-lite 而误跑旧包、结论作废。
 
         // 本地包（AC8227L 诊断用）：大版本跟随上游 vc332，三位小版本为本地改动序号。
-        // 332.001 → versionCode 332001（上游规则见文件末尾的版本自检）。
-        versionCode = 332001
-        versionName = "1.7.2-vc332.001"
+        // 332.004 → versionCode 332004（上游规则见文件末尾的版本自检）。
+        versionCode = 332004
+        versionName = "1.7.2-vc332.004"
     }
 
     // 日志上云 token 脱敏（公开源码前置条件）：不再硬编码进源码，改由 local.properties

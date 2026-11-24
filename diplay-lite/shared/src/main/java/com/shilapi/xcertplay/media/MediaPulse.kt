@@ -19,10 +19,29 @@ object MediaPulse {
     @Volatile
     private var seen = false
 
+    /** vc332L4：媒体流被 TEARDOWN（`onAudioStopped`）的显式「停」信号（毫秒时刻，0=无）。 */
+    @Volatile
+    private var closedAtMs = 0L
+
     /** 媒体流收到一个包（由 AndroidMediaSink 在 audioType=media 的 RTP 入队时调用）。 */
     fun onMediaPacket() {
         lastNanos = SystemClock.elapsedRealtimeNanos()
         seen = true
+        closedAtMs = 0L
+    }
+
+    /**
+     * vc332L4：媒体流被 TEARDOWN —— 这是 iPhone 亲口说的「这段没了」，比等静默超时快得多。
+     * 只做「加速判停」，不直接下结论：app 层仍会留一小段缓冲并复核是否又开始了。
+     */
+    fun onStreamClosed() {
+        if (seen) closedAtMs = SystemClock.elapsedRealtime()
+    }
+
+    /** 距离媒体流被 TEARDOWN 过了多少毫秒；没有该信号返回 [Long.MAX_VALUE]。 */
+    fun closedMs(): Long {
+        val at = closedAtMs
+        return if (at == 0L) Long.MAX_VALUE else SystemClock.elapsedRealtime() - at
     }
 
     /** 距上一次媒体包过了多少毫秒；从未收到过返回 [Long.MAX_VALUE]。 */
@@ -35,5 +54,6 @@ object MediaPulse {
     fun reset() {
         lastNanos = 0L
         seen = false
+        closedAtMs = 0L
     }
 }
