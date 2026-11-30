@@ -3,9 +3,8 @@ package com.shilapi.xcertplay.hud
 import android.content.Context
 import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 
-/** Nonblocking boundary between phone control messages and vendor services. */
 object BydNavigationOutputs {
-    /** Recover a journaled interrupted output when the app opens, even before a phone reconnects. */
+
     fun onAppOpened(context: Context) { if (BydStandaloneHudOutput.available(context)) start(context) }
     fun setDiagnosticHold(hold: Boolean) { BydStandaloneHudOutput.syntheticHold = hold }
     @Volatile private var useStandalone = false
@@ -26,7 +25,7 @@ object BydNavigationOutputs {
     internal fun onFrame(frame: Iap2Frame) {
         if (frame.messageId != BydHudRouteState.ROUTE_GUIDANCE_UPDATE &&
             frame.messageId != BydHudRouteState.ROUTE_GUIDANCE_MANEUVER_UPDATE) return
-        val owned = frame // Iap2Frame is immutable and defensively copies its payload.
+        val owned = frame
         if (useStandalone) standalone.submit { BydStandaloneNavigationBridge.onFrame(owned) }
         else {
             hud.submit { BydHudBridge.onFrame(owned) }
@@ -34,6 +33,5 @@ object BydNavigationOutputs {
         }
     }
 
-    /** Best effort while alive; Android does not guarantee callbacks before force-stop. */
     fun endNow() { standalone.clear(); hud.clear(); cluster.clear() }
 }

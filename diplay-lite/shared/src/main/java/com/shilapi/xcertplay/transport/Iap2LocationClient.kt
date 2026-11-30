@@ -10,7 +10,6 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
-/** One Android location sample converted into the fields carried by the NMEA pair. */
 data class CarPlayLocationFix(
     val latitudeDegrees: Double,
     val longitudeDegrees: Double,
@@ -30,10 +29,8 @@ data class CarPlayLocationFix(
     }
 }
 
-/** Supplies location data only while the phone has subscribed to iAP2 LocationInformation. */
-// API16 适配：AutoCloseable 是 API 19+ 接口，统一改用 Closeable（API 1）。
 interface Iap2LocationProvider : Closeable {
-    /** Starts location updates and returns whether at least one source was subscribed. */
+
     fun start(): Boolean
 
     fun stop()
@@ -45,7 +42,6 @@ interface Iap2LocationProvider : Closeable {
     }
 }
 
-/** LIVI-compatible $GPGGA + $GPRMC encoding used by iAP2 0xFFFB. */
 object NmeaLocationEncoder {
     fun encode(fix: CarPlayLocationFix): String {
         val timestamp = fix.timestampMillis
@@ -118,7 +114,6 @@ object NmeaLocationEncoder {
 
     private data class NmeaCoordinate(val value: String, val hemisphere: String)
 
-    // API16 适配：java.time 是 API 26+，用 UTC Calendar（API 1）换算 NMEA 时间字段。
     private class Timestamp(millis: Long) {
         private val fields: Calendar = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
             timeInMillis = millis

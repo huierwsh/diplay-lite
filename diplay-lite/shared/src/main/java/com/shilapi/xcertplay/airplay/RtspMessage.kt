@@ -1,12 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/**
- * RTSP/HTTP-style request framing for the CarPlay control channel.
- *
- * The control connection on TCP :7000 speaks a text request line plus headers plus an optional
- * body, using the same framing RTSP and HTTP share. Encryption, once pair-verify completes, wraps
- * this framing in a separate layer.
- */
 object RtspMessage {
     data class Request(
         val method: String,
@@ -34,7 +27,6 @@ object RtspMessage {
         500 to "Internal Server Error",
     )
 
-    /** Parses as many complete messages as are buffered, retaining any partial remainder. */
     fun parseMessages(buffer: ByteArray): Parsed {
         val messages = ArrayList<Request>()
         var offset = 0
@@ -72,7 +64,6 @@ object RtspMessage {
         return Parsed(messages, buffer.copyOfRange(offset, buffer.size))
     }
 
-    /** Builds a response, echoing the request protocol and CSeq. */
     fun buildResponse(request: Request, response: Response): ByteArray {
         val protocol = response.protocol ?: request.protocol
         val status = response.status ?: 200

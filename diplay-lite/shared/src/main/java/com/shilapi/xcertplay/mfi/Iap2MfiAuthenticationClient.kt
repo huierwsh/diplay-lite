@@ -4,7 +4,6 @@ import com.shilapi.xcertplay.iap2.message.Iap2AuthenticationMessages
 import com.shilapi.xcertplay.iap2.session.Iap2Session
 import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 
-/** Runs LIVI's minimal iAP2 CSM MFi exchange without taking ownership of [Iap2Session]. */
 class Iap2MfiAuthenticationClient(
     private val authentication: MfiAuthenticator,
     private val maximumCertificateLength: Int = MfiAuthenticator.DEFAULT_MAXIMUM_CERTIFICATE_OUTPUT_LENGTH,
@@ -15,7 +14,6 @@ class Iap2MfiAuthenticationClient(
         }
     }
 
-    /** Blocks until the phone confirms AA05, or throws a typed authentication failure. */
     fun run(
         session: Iap2Session,
         timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
@@ -115,5 +113,4 @@ class Iap2MfiAuthenticationClient(
     }
 }
 
-/** A malformed, rejected, unexpected, or timed-out iAP2 MFi authentication exchange. */
 class Iap2MfiAuthenticationException(message: String, cause: Throwable? = null) : MfiException(message, cause)

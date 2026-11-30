@@ -1,9 +1,5 @@
 package com.shilapi.xcertplay.hud
 
-/**
- * Apple iAP2 RouteGuidanceManeuverType -> Gaode maneuver code, the vocabulary of the BYD HUD
- * icon set (assets/byd-hud-icons/0x<code>.png) and of the native HUD arrow.
- */
 internal object BydManeuverCodes {
     const val NONE = 0
     const val LEFT = 1
@@ -19,10 +15,9 @@ internal object BydManeuverCodes {
     const val ROUNDABOUT_EXIT = 24
     const val DESTINATION = 48
 
-    private const val ROUNDABOUT_EXIT_BASE = 24 // + exit 1..10, right-hand traffic
-    private const val ROUNDABOUT_EXIT_BASE_LEFT_HAND = 34 // + exit 1..10, left-hand traffic
+    private const val ROUNDABOUT_EXIT_BASE = 24
+    private const val ROUNDABOUT_EXIT_BASE_LEFT_HAND = 34
 
-    /** [drivingSide] 1 is Apple's left-hand driving. */
     fun gaode(appleType: Int, drivingSide: Int): Int {
         val leftHand = drivingSide == 1
         if (appleType in 28..46) {
@@ -49,11 +44,6 @@ internal object BydManeuverCodes {
         }
     }
 
-    /**
-     * Native HUD arrow (field 28): 1 left, 2 right, 3 slight left, 5 slight right, 7/8 U-turn,
-     * 11 straight, 99 blank. Anything else renders as a phantom left arrow, so glyph-less
-     * maneuvers (roundabouts, destination) are blank and rely on the field-8 icon; 0 clears.
-     */
     fun hudArrow(gaode: Int): Int = when (gaode) {
         NONE -> 0
         LEFT, SHARP_LEFT -> 1

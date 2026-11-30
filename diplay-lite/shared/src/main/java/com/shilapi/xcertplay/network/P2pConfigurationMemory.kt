@@ -1,12 +1,8 @@
 package com.shilapi.xcertplay.network
 
-// vc156（移植自上游 0.2.21 P2pConfigurationMemory.kt）：只记无线电设置（确认成功的建组请求 +
-// 当时 STA 信道），绝不存网络凭据/设备标识/地址；CarPlay 鉴权首帧（onCarPlayConfirmed）才落盘。
-
 import android.content.Context
 import java.util.UUID
 
-/** Only radio settings are stored: never network credentials, phone identifiers or addresses. */
 internal class P2pConfigurationMemory(context: Context) {
     private val prefs = context.getSharedPreferences("carplay_wifi_p2p_success", Context.MODE_PRIVATE)
     data class Record(val encoded: String, val request: P2pCreationRequest, val stationMHz: Int?)
@@ -32,7 +28,6 @@ internal class P2pConfigurationMemory(context: Context) {
         return synchronized(prefs) { prefs.edit().putString("confirmed", encoded).commit() }
     }
 
-    /** A late close from an older manager must not erase a newer successful session. */
     fun forget(record: Record): Boolean = runCatching { synchronized(prefs) {
         if (prefs.getString("confirmed", null) != record.encoded) false
         else prefs.edit().remove("confirmed").commit()

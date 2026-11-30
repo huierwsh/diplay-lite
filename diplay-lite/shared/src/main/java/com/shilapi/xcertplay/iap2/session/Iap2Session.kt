@@ -11,13 +11,6 @@ import com.shilapi.xcertplay.transport.BlockingDuplexByteStream
 import com.shilapi.xcertplay.transport.Iap2CsmChannel
 import java.io.Closeable
 
-/**
- * One immediately readable and writable iAP2 CSM session.
- *
- * [Iap2CsmChannel] remains the lower-level frame transport. This class is the protocol-facing
- * facade used by services: it accepts endpoint builders, sends complete frames, receives complete
- * frames, and exposes the typed body reader.
- */
 class Iap2Session private constructor(
     private val channel: Iap2CsmChannel,
     private val traceContext: String,
@@ -29,7 +22,7 @@ class Iap2Session private constructor(
         val ready = try {
             channel.awaitReady(timeoutMillis)
         } catch (failure: Throwable) {
-            // M6k6：无线首握死亡（iPhone 静默掐线）此前只从这条路无声穿出（零 trace）。
+
             emitTrace(
                 "IAP2 [${traceContext}] AWAIT-READY FAILED: " +
                     (failure.message ?: failure.javaClass.simpleName),
@@ -41,7 +34,6 @@ class Iap2Session private constructor(
         return ready
     }
 
-    /** M6k6：把底层链路事件环形记录导出到 trace，死亡现场不再缺失。 */
     private fun dumpLinkTrace() {
         val events = channel.recentLinkTrace()
         if (events.isNotEmpty()) {
@@ -65,6 +57,19 @@ class Iap2Session private constructor(
             dumpLinkTrace()
             throw failure
         }
+    }
+
+    fun sendBestEffort(frame: Iap2Frame, timeoutMillis: Long = DEFAULT_SEND_TIMEOUT_MILLIS): Boolean {
+        val sent = try {
+            channel.sendBestEffort(frame, timeoutMillis)
+        } catch (failure: Throwable) {
+            emitTrace(Iap2FrameFormatter.formatFailure(Iap2TraceDirection.TX, traceContext, frame.messageId, failure))
+            dumpLinkTrace()
+            return false
+        }
+        if (sent) emitFrameTrace(Iap2TraceDirection.TX, frame)
+        else emitTrace("IAP2 TX [$traceContext] 0x${frame.messageId.toString(16)} location dropped (best-effort)")
+        return sent
     }
 
     fun send(
@@ -129,7 +134,7 @@ class Iap2Session private constructor(
         try {
             onTrace(message)
         } catch (_: Exception) {
-            // Logging must never change protocol behavior.
+
         }
     }
 
@@ -150,7 +155,6 @@ class Iap2Session private constructor(
         ): Iap2Session =
             Iap2Session(Iap2CsmChannel.openWireless(underlying), traceContext, onTrace)
 
-        /** [BT-PROBE] t3 蓝牙兼容实验：按 probeMode 轮换无线握手策略（0=现行 1=静默 2=主动）。 */
         fun openWirelessProbe(
             underlying: BlockingDuplexByteStream,
             probeMode: Int,

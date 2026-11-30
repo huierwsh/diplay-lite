@@ -5,12 +5,6 @@ import java.security.GeneralSecurityException
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLEngineResult
 
-/**
- * Blocking plaintext stream carried by one client-mode TLS engine and one owned byte stream.
- *
- * [open] completes the TLS handshake before returning. Calls must run on worker threads. This
- * class does not send Lockdown StartSession/StartService messages and does not persist records.
- */
 class TlsDuplexChannel private constructor(
     private val underlying: BlockingDuplexByteStream,
     private val engine: SSLEngine,
@@ -89,12 +83,12 @@ class TlsDuplexChannel private constructor(
                 }
             }
         } catch (_: Exception) {
-            // close_notify is best effort; closing the owned transport is the final boundary.
+
         } finally {
             try {
                 underlying.close()
             } catch (_: Exception) {
-                // The local state remains closed.
+
             }
         }
     }
@@ -198,7 +192,6 @@ class TlsDuplexChannel private constructor(
         }
     }
 
-    /** Returns true only when further inbound TLS processing is required. */
     private fun progressPostHandshake(initialStatus: SSLEngineResult.HandshakeStatus): Boolean {
         var status = initialStatus
         var steps = 0
@@ -320,7 +313,7 @@ class TlsDuplexChannel private constructor(
             try {
                 underlying.close()
             } catch (_: Exception) {
-                // Preserve the original failure.
+
             }
         }
         return synchronized(stateLock) { failure ?: mapped }
@@ -397,7 +390,6 @@ class TlsDuplexChannel private constructor(
         private const val MAXIMUM_CLOSE_WRAP_STEPS = 4
         private const val NANOS_PER_MILLISECOND = 1_000_000L
 
-        /** Creates and fully handshakes a TLS client stream, taking ownership of [underlying]. */
         @JvmStatic
         @Throws(IphoneUsbException::class, GeneralSecurityException::class)
         fun open(
@@ -408,8 +400,7 @@ class TlsDuplexChannel private constructor(
             require(handshakeTimeoutMillis > 0) { "handshakeTimeoutMillis must be positive" }
             try {
                 val engine = LockdownTlsEngineFactory.create(pairRecord)
-                // API16 适配：老 dalvik 的 JSSE 只支持 TLSv1.0/TLSv1.1，这里按引擎实际
-                // supported 集合取交集——API 20+ 有 TLSv1.2 就用之，老设备退化到 1.0。
+
                 val supported = engine.supportedProtocols.toSet()
                 val enabled = ALLOWED_PROTOCOLS.filter(supported::contains).toTypedArray()
                 if (enabled.isEmpty() && supported.isEmpty()) {
@@ -425,7 +416,7 @@ class TlsDuplexChannel private constructor(
                 try {
                     underlying.close()
                 } catch (_: Exception) {
-                    // Preserve the handshake failure.
+
                 }
                 throw error
             }

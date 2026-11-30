@@ -1,10 +1,7 @@
 package com.shilapi.xcertplay.usbbt
 
-/** USB ROM identities and epatch wire formats, checked against Linux btrtl's public protocol.
- * See FIRMWARE.md for sources, formats deliberately excluded, and hardware validation limits.
- */
 internal object RealtekFirmware {
-    // Bluetooth SIG Company Identifier (distinct from USB VID 0x0bda).
+
     const val COMPANY_ID = 0x005d
     const val READ_ROM_VERSION = 0xfc6d
     const val FRAGMENT_SIZE = 252
@@ -25,7 +22,6 @@ internal object RealtekFirmware {
         val configAsset get() = "usbbt_fw/rtl_bt/${name}_config.bin"
     }
 
-    // USB identities only. UART B/BS/CS/DS firmware must never substitute for USB BU/CU.
     val profiles = listOf(
         Profile("rtl8723a", 0x1200, 0x000b, 0x06, null),
         Profile("rtl8723b", 0x8723, 0x000b, 0x06, 1),
@@ -50,7 +46,6 @@ internal object RealtekFirmware {
             version.revision == it.revision && (it.hci == 0 || version.hci == it.hci)
     }
 
-    /** Select exactly one ROM ECO patch, replacing its version trailer, then append config. */
     fun image(firmware: ByteArray, config: ByteArray?, profile: Profile, romVersion: Int, keyId: Int = 0): ByteArray {
         require(firmware.size in 8..1_048_576) { "invalid firmware size" }
         require(romVersion in 0..255 && keyId in 0..255) { "invalid ROM or security key ID" }
@@ -109,7 +104,6 @@ internal object RealtekFirmware {
 
     fun isV2(data: ByteArray) = data.size >= 8 && hasSignature(data, "RTBTCore")
 
-    /** V2 snippets/dummy/security sections are filtered by ECO/key and sent in priority order. */
     private fun v2Patch(data: ByteArray, end: Int, rom: Int, key: Int): ByteArray {
         data class Part(val priority: Int, val order: Int, val offset: Int, val length: Int)
         val sections = u32(data, 16)
@@ -155,8 +149,7 @@ internal object RealtekFirmware {
     fun fragments(image: ByteArray): Sequence<ByteArray> {
         require(image.isNotEmpty() && image.size <= 1_048_576) { "invalid download image size" }
         return sequence {
-            // 末片必须携带有效载荷：size 恰为 FRAGMENT_SIZE 整数倍时 size/FRAGMENT_SIZE 会多算一片
-            // 零长度结束片，控制器拒收该片的 ack 会误判整次下载失败（上游 btrtl 无此行为）。
+
             val last = (image.size - 1) / FRAGMENT_SIZE
             var wireIndex = 0
             for (part in 0..last) {

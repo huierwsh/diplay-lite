@@ -1,8 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/**
- * Display scaling uses tenths so the UI can expose only the supported 0.3x..1.0x steps.
- */
 object CarPlayDisplayScale {
     const val MIN_TENTHS = 3
     const val MAX_TENTHS = 10

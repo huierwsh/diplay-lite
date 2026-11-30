@@ -52,7 +52,6 @@ sealed interface CarPlayBonjourEvent {
     ) : CarPlayBonjourEvent
 }
 
-/** Saved reports need discovery outcomes without phone names, addresses, or pairing identifiers. */
 fun CarPlayBonjourEvent.diagnosticSummary(): String = when (this) {
     is CarPlayBonjourEvent.Discovery -> "control discovery stage=$stage ipv4=$ipv4Count ipv6=$ipv6Count"
     is CarPlayBonjourEvent.Resolved ->
@@ -63,7 +62,6 @@ fun CarPlayBonjourEvent.diagnosticSummary(): String = when (this) {
     }
 }
 
-/** Pure protocol values shared by the Android runtime and JVM tests. */
 object CarPlayBonjourProtocol {
     fun airPlayTxtRecords(
         config: AirPlayConfig,
@@ -114,34 +112,21 @@ object CarPlayBonjourProtocol {
     }
 }
 
-/**
- * Publishes the accessory AirPlay service and discovers the iPhone's CarPlay control service.
- *
- * The NSD callbacks only enqueue work. Resolution, probing, and [onEvent] all run on the worker
- * started by [start], so a blocking consumer callback never runs on the caller or main thread.
- */
 class CarPlayBonjour(
     context: Context,
     private val config: AirPlayConfig,
     private val identity: AirPlayIdentity,
     private val advertisedHost: String? = null,
     useInterfaceMdns: Boolean = false,
-    // vc269（MX6 取证）：广播地址诊断行（走宿主 debugLog 落文件日志）。
+
     private val onDiagnostic: (String) -> Unit = {},
     private val onEvent: (CarPlayBonjourEvent) -> Unit = {},
 ) : Closeable {
-    // API16 适配：NsdServiceInfo 的 getter（getServiceName/getServiceType/getPort/
-    // getHost/getAttributes）是 API 21+，故 4.x 上 discovery 队列恒空、probe 不跑；
-    // 但广播只依赖 setter（API16 可用），由系统 NsdManager 完成，不绑接口地址。
+
     private val useInterfaceMdns =
-        // 4.1 实测修正（10-02 20:17）：JmDNS 绑热点接口 setsockopt 报 ENODEV，
-        // API16 改走系统 NsdManager 广播（setter API16 可用、系统处理接口与多播）。
-        // 接口模式（绑多播接口地址）仅保留给 5.0+ 完整版 VPN 多接口场景。
+
         useInterfaceMdns && Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP
-    // 山海车机实测（10-06，T53/M6k14 栈顶帧实证）：该 ROM 的 nsd 系统服务残废，
-    // getSystemService(NSD) 在 NsdManager.<init>（getMessenger:592）当场 NPE——
-    // 而此处是构造期急切求值，JmDNS 分支（API<21）根本用不到它，NPE 直接致命化整个 bring-up。
-    // 修复：获取加护栏置空，NSD 分支用到时再降级报「广播失败（非致命）」，蓝牙直连不受影响。
+
     private val nsdManager: NsdManager? = runCatching {
         (context.applicationContext ?: context)
             .getSystemService(Context.NSD_SERVICE) as NsdManager
@@ -169,11 +154,11 @@ class CarPlayBonjour(
     @Volatile
     private var activeSocket: Socket? = null
     private var interfaceMdns: JmDNS? = null
-    // 广播就绪信号（vc310 起无凭证闸门消费者，仅保留状态位与 countDown 语义）。
+
     private val advertiseLatch = CountDownLatch(1)
     @Volatile
     private var advertised = false
-    /** 本代注册进 JmDNS 的 ServiceInfo（close 时用它注销）。 */
+
     private var registeredInfo: ServiceInfo? = null
 
     private val interfaceListener = object : ServiceListener {
@@ -185,8 +170,7 @@ class CarPlayBonjour(
         }
 
         override fun serviceRemoved(event: ServiceEvent) {
-            // 1.0.15：去重键含地址（见 serviceResolved），按名字前缀清理该服务的所有地址条目。
-            // 注意：不用 Collection.removeIf（Java 8 默认方法，API<24 无 desugaring 保证）。
+
             val prefix = event.name + "|"
             val iterator = seenServices.iterator()
             while (iterator.hasNext()) {
@@ -198,7 +182,7 @@ class CarPlayBonjour(
         override fun serviceResolved(event: ServiceEvent) {
             if (closed) return
             val info = event.info
-            // Keep the HTTP probe in the same address family as its bound source.
+
             val address = info.inetAddresses.firstOrNull {
                 (it is Inet4Address) == (localAdvertisedAddress is Inet4Address)
             }?.let(::applyLocalScope)
@@ -210,9 +194,7 @@ class CarPlayBonjour(
                 ))
                 return
             }
-            // 1.0.15（借鉴 carlito 61e3fa4）：多网卡车机上同一服务名可能经多个 LAN 地址
-            // 应答；去重键加入地址维度，避免首个（可能是陈旧/错误网段的）地址独占去重，
-            // 后续正确网段的应答仍可进入探测队列。
+
             if (!seenServices.add(event.name + "|" + (address.hostAddress ?: ""))) return
             val endpoint = CarPlayBonjourEndpoint(
                 event.name, address.hostAddress ?: return, info.port,
@@ -251,7 +233,7 @@ class CarPlayBonjour(
 
         override fun onServiceFound(serviceInfo: NsdServiceInfo) {
             if (closed) return
-            // API16 适配：NsdServiceInfo 读取方法是 API 21+，低版本由 JmDNS 分支接管。
+
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return
             val name = serviceInfo.serviceName ?: return
             val type = serviceInfo.serviceType ?: CARPLAY_CONTROL_SERVICE_TYPE
@@ -261,7 +243,7 @@ class CarPlayBonjour(
         }
 
         override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-            // API16 适配：同上。
+
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return
             val name = serviceInfo.serviceName ?: return
             val type = serviceInfo.serviceType ?: CARPLAY_CONTROL_SERVICE_TYPE
@@ -269,7 +251,6 @@ class CarPlayBonjour(
         }
     }
 
-    /** Starts publication and discovery. Calling this more than once is harmless. */
     fun start() {
         synchronized(lifecycleLock) {
             check(!closed) { "CarPlayBonjour is closed" }
@@ -281,16 +262,12 @@ class CarPlayBonjour(
                     val address = requireNotNull(localAdvertisedAddress ?: fallbackLocalAddress()) {
                         "Interface mDNS requires a local advertised address"
                     }
-                    // M6k20（移植自 carlito fork dfb638c「preserve discovery」思想）：
-                    // 接口绑定失败（ENODEV/ENODEV 类）时回落无接口模式（内核选默认多播出口），
-                    // 而不是直接放弃广播。全部失败才向上抛（controller 侧仍有非致命降级）。
+
                     val dns = try {
-                        // vc258（B）：预热模式复用进程内实例，跨代只重注册服务。
+
                         obtainMdns(address, "carplay-${config.deviceId.replace(":", "")}")
                     } catch (error: Exception) {
-                        // 实测坑：报错需可区分 mDNS(5353) 与 AirPlay(7000) 的端口占用。
-                        // 山海车机实测（10-06）：JmDNS 枚举畸形网卡时抛 NPE 而非 IOException，
-                        // catch 收窄会穿透致命化整个 bring-up，故放宽到 Exception。
+
                         val bindFailure = IOException(
                             "JmDNS mDNS(UDP 5353) 绑定失败: ${error.javaClass.simpleName}: ${error.message}",
                             error,
@@ -313,17 +290,14 @@ class CarPlayBonjour(
                     )
                     dns.registerService(airPlayInfo)
                     registeredInfo = airPlayInfo
-                    // vc272：绑接口分支补挂广播地址探针（vc269 只挂在 API<21 分支，
-                    // K60/TS7/MX6 全走本分支，日志里才能看到 A 记录实际地址）。
+
                     logAdvertisementAddresses(airPlayInfo)
                 } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) {
-                    // API16 实测修正（10-02 20:26）：NsdManager 的 setAttribute 是 API 21+，
-                    // 4.1 广播带不了 txt（CarPlay 必需）；JmDNS 绑热点接口 ENODEV，改无接口
-                    // 模式由内核选默认多播出口。discovery 仍不可用（getter 21+），不影响广播。
+
                     val dns = try {
                         JmDNS.create("carplay-${config.deviceId.replace(":", "")}")
                     } catch (error: Exception) {
-                        // 同上：JmDNS 可能抛 NPE（畸形网卡枚举），放宽 catch 防穿透。
+
                         throw IOException(
                             "JmDNS mDNS(UDP 5353) 无接口绑定失败: ${error.javaClass.simpleName}: ${error.message}" +
                                 "；接口诊断 ${networkInterfaceDiagnostics()}",
@@ -357,7 +331,7 @@ class CarPlayBonjour(
                     isDaemon = true
                     start()
                 }
-                // vc258（A）：广播路径已走完（JmDNS 已注册 / NSD 已提交），放行凭证闸门。
+
                 advertised = true
                 advertiseLatch.countDown()
             } catch (error: Exception) {
@@ -376,7 +350,7 @@ class CarPlayBonjour(
                 interfaceMdns = null
                 registeredInfo = null
                 releaseMulticastLock()
-                // 广播失败不能把凭证闸门堵死：一律放行（controller 已有非致命降级）。
+
                 advertiseLatch.countDown()
                 throw error
             }
@@ -407,7 +381,7 @@ class CarPlayBonjour(
             workerToJoin = worker
             worker = null
             workerToJoin?.interrupt()
-            // vc258（B）：预热模式下 JmDNS 实例与多播锁保留到下一次连接，不在此释放。
+
             releaseMulticastLock()
         }
         releaseMdns(dnsToClose, registeredInfo)
@@ -432,9 +406,7 @@ class CarPlayBonjour(
 
     @Suppress("DEPRECATION")
     private fun registerAirPlay(nsd: NsdManager) {
-        // API16 实测修正（10-02 20:26）：NsdServiceInfo 的 setter 中仅
-        // serviceName/serviceType/port 是 API 16，setAttribute/setHost 是 API 21+。
-        // 低版本广播由 JmDNS 无接口分支接管，此处守卫仅作防御。
+
         val serviceInfo = NsdServiceInfo().apply {
             serviceName = config.deviceName
             serviceType = AIRPLAY_SERVICE_TYPE
@@ -471,10 +443,6 @@ class CarPlayBonjour(
         return address
     }
 
-    /**
-     * API16 适配：4.x 上 JmDNS 分支不再强制要求显式 advertisedHost，兜底从网卡探测
-     * 一个非回环 IPv4（典型为车机热点网卡 192.168.43.1 之类）。
-     */
     private fun fallbackLocalAddress(): InetAddress? = try {
         Collections.list(NetworkInterface.getNetworkInterfaces())
             .firstOrNull { it.isUp && !it.isLoopback }
@@ -486,15 +454,6 @@ class CarPlayBonjour(
         null
     }
 
-    /**
-     * vc269（MX6 现场取证）：把「mDNS 广播最终用的是哪个地址」落进文件日志。
-     *
-     * 为什么需要：API<21 走的是 `JmDNS.create(name)`（不绑接口），A/AAAA 记录取
-     * `InetAddress.getLocalHost()`，多播出口由内核默认路由决定。多网卡车机（usb0 10.0.x.x
-     * + 热点 wlan0 192.168.43.1）上可能广播出 iPhone 根本到不了的地址——现场表现就是
-     * 「iPhone 已入网却永远 0 TCP」，而日志里只能看到被打码的 `192.168.*.*`，无从分辨。
-     * 只读日志，不参与任何连接判断。
-     */
     private fun logAdvertisementAddresses(info: ServiceInfo) {
         val localHost = runCatching { InetAddress.getLocalHost().hostAddress }.getOrNull()
         val server = runCatching { info.server }.getOrNull()
@@ -516,11 +475,6 @@ class CarPlayBonjour(
         }
     }
 
-    /**
-     * 网络接口诊断（第五轮实测 10-02 20:45）：JmDNS 无接口模式仍报
-     * setsockopt ENODEV。枚举 /sys/class/net 各接口的 flags、up 状态、
-     * supportsMulticast 与地址列表，定位是接口不支持多播还是内核多播出口缺失。
-     */
     private fun networkInterfaceDiagnostics(): String = try {
         val out = StringBuilder()
         val base = File("/sys/class/net")
@@ -579,7 +533,7 @@ class CarPlayBonjour(
     }
 
     private fun handleService(service: NsdServiceInfo) {
-        // API16 适配：NsdServiceInfo 读取方法是 API 21+，低版本队列恒为空，双保险守卫。
+
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return
         val resolved = resolveWithRetry(service) ?: return
         val address = preferredAddress(resolved) ?: return
@@ -603,7 +557,7 @@ class CarPlayBonjour(
 
     @Suppress("DEPRECATION")
     private fun resolveWithRetry(service: NsdServiceInfo): NsdServiceInfo? {
-        // API16 适配：NsdManager.resolveService 回调字段是 API 21+，低版本恒返回 null。
+
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return null
         repeat(RESOLVE_ATTEMPTS) { attempt ->
             if (closed) return null
@@ -661,7 +615,7 @@ class CarPlayBonjour(
         val addresses = when {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE ->
                 serviceInfo.hostAddresses.orEmpty()
-            // API16 适配：serviceInfo.host 是 API 21+，低版本无地址（恒由 JmDNS 分支处理）。
+
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP ->
                 listOfNotNull(serviceInfo.host)
             else -> emptyList()

@@ -9,10 +9,6 @@ import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/**
- * Publishes CarPlay arrows and distance to the BYD instrument cluster through the stock
- * AMap adapter (com.byd.amapservice), independently of the SOME/IP windshield HUD path.
- */
 internal object BydClusterBridge {
     private const val TAG = "DiPlay-BYD-Cluster"
     private const val AMAP_PACKAGE = "com.byd.amapservice"
@@ -21,7 +17,7 @@ internal object BydClusterBridge {
     private const val KEY_STATE = 10019
     private const val STATE_ENDED = 9
     private const val KEEPALIVE_TICKS = 5
-    private const val FLAG_RECEIVER_INCLUDE_BACKGROUND = 0x01000000 // hidden Intent flag, as sent by stock clients
+    private const val FLAG_RECEIVER_INCLUDE_BACKGROUND = 0x01000000
 
     private val lock = Any()
     private val route = BydHudRouteState()
@@ -65,12 +61,12 @@ internal object BydClusterBridge {
     }
 
     fun clear() = synchronized(lock) {
-        route.clear() // Prevent the keepalive from restoring guidance after cleanup.
+        route.clear()
         if (available && lastSent != null) sendEndLocked()
     }
 
     private fun tick() = synchronized(lock) {
-        // Guidance can expire without a frame (a list that stays empty), so check every second.
+
         if (lastSent != null && route.currentApple() == null) sendEndLocked()
         else if (++ticksSinceSend >= KEEPALIVE_TICKS) sendCurrentLocked(force = true)
     }
@@ -135,8 +131,6 @@ internal object BydClusterBridge {
         Log.i(TAG, "cluster guidance ended")
     }
 
-    // IS_BYD_MAP=true is required: the adapter drops foreign frames while it believes the stock map navigates.
-    // 自定义隐藏 flag 0x01000000 不在 addFlags 的 @IntDef 白名单内，lint 按 WrongConstant 误报。
     @SuppressLint("WrongConstant")
     private fun baseIntent(keyType: Int) = Intent(AMAP_ACTION).apply {
         setPackage(AMAP_PACKAGE)

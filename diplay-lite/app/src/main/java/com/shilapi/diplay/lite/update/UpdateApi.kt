@@ -8,7 +8,6 @@ import java.net.HttpURLConnection
 import java.net.SocketTimeoutException
 import java.net.URL
 
-/** vc248：一次检查更新的结果（来源 = Gitee 公开仓 `releases/latest`，单次请求）。 */
 internal class ReleaseInfo(
     val versionCode: Int,
     val versionName: String,
@@ -17,20 +16,12 @@ internal class ReleaseInfo(
     val sha256: String,
 )
 
-/** vc248：检查更新的用户可见失败（message 直接进界面，一屏一句人话 + 下一步）。 */
 internal class UpdateCheckException(val userMessage: String) : Exception(userMessage)
 
 internal object UpdateApi {
-    /**
-     * vc250（VC250-04）：版本名提取，容忍 `1.5.0-vc249`、`1.5.0（vc249）`、`1.5.0(vc249)`
-     * 三种写法；命中的统一写成 `1.5.0-vc249`（落盘名/弹窗都不再出现全角括号）。
-     * 三段数字 + `vc<code>` 的旧写法结果与 vc248 完全一致；纯 `vc249` 标题不命中，仍回落 tag。
-     */
+
     private val VERSION_NAME = Regex("""(\d+\.\d+\.\d+)[\s\-（(]*vc(\d+)""")
-    /**
-     * 单次匿名 GET `releases/latest`：解析版本号、更新内容、APK 资产直链。
-     * 失败抛 [UpdateCheckException]；调用方只呈现一次结果，不重试。
-     */
+
     fun fetchLatest(): ReleaseInfo {
         val startedAt = System.currentTimeMillis()
         var conn: HttpURLConnection? = null
@@ -108,7 +99,7 @@ internal object UpdateApi {
         val name = json.optString("name", "")
         val versionCode = versionCodeOf(tag) ?: versionCodeOf(name)
             ?: throw UpdateCheckException("发行信息不完整，请到发行页手动下载：${UpdateConfig.RELEASE_PAGE}")
-        // vc250（VC250-04）：比较逻辑不变（仍比 versionCode）；仅版本名提取放宽分隔符。
+
         val versionName = VERSION_NAME.find("$name $tag")?.let {
             "${it.groupValues[1]}-vc${it.groupValues[2]}"
         } ?: tag

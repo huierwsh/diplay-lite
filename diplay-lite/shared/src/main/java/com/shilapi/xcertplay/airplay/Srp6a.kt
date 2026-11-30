@@ -3,17 +3,10 @@ package com.shilapi.xcertplay.airplay
 import java.math.BigInteger
 import java.security.SecureRandom
 
-/**
- * SRP-6a server (RFC 5054 3072-bit group, SHA-512), the AirPlay pair-setup variant.
- *
- * The username is the literal "Pair-Setup" and the password is the fixed setup code. This is a
- * clean-room port of LIVI's `srp.ts` over java.math.BigInteger.
- */
 object Srp6a {
     private const val SALT_BYTES = 16
     private const val PRIVATE_BYTES = 32
 
-    /** RFC 5054 3072-bit prime. */
     private const val N_HEX =
         "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD129024E088A67CC74" +
             "020BBEA63B139B22514A08798E3404DDEF9519B3CD3A431B302B0A6DF25F1437" +

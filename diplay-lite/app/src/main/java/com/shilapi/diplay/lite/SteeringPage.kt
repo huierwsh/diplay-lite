@@ -15,15 +15,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
-/**
- * M6k26：方向盘按键学习页（1.0.29，设置页同款骨架的独立页面）。
- *
- * 两代布局教训（同一页面在 t3/3e 上顶栏可见、主体全黑）：
- *   v1 全屏 Dialog + 左右分栏 weight → EMUI/api19 内容区不渲染；
- *   v2 页面路由 + 左右分栏 weight → 同样黑屏。
- * v3 彻底放弃分栏与 weight，完全复刻设置页已验证的渲染骨架：
- *   ScrollView > column（垂直卡片堆叠，无 weight、无嵌套滚动），逻辑不变。
- */
 internal class SteeringPage(private val activity: MainActivity) {
 
     private val learningOwner = Any()
@@ -32,7 +23,6 @@ internal class SteeringPage(private val activity: MainActivity) {
 
     private var localKeyHook: ((keyCode: Int, action: Int) -> Unit)? = null
 
-    // 状态卡片引用
     private var stTitle: TextView? = null
     private var stSub: TextView? = null
     private var conflictNote: TextView? = null
@@ -50,12 +40,10 @@ internal class SteeringPage(private val activity: MainActivity) {
     private var countdownRemain = 0
     private var countdownTask: Runnable? = null
 
-    // 待确认的候选绑定（confirm 态）
     private var pendingCandidate: SteeringBinding? = null
     private var pendingConflictOperation: String? = null
     private var pendingLabel = ""
 
-    // 本地按键学习白名单：媒体键 + 语音助手 + 音量键（24/25，部分 ROM 会先消费，抓不到时靠管线源）
     private val localLearnableKeys = setOf(
         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
         KeyEvent.KEYCODE_MEDIA_PLAY,
@@ -76,16 +64,12 @@ internal class SteeringPage(private val activity: MainActivity) {
         "siri" to "Siri",
     )
 
-    // ---------- 页面构建（设置页同款骨架） ----------
-
-    /** 由 MainActivity.render() 调用：ScrollView + 垂直 column，与设置页完全同构。 */
     fun buildRoot(): View {
         val column = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dip(16), dip(8), dip(16), dip(32))
         }
 
-        // 顶栏：返回箭头 + 标题（复刻设置页 buildHeader）
         column.addView(
             LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -111,7 +95,6 @@ internal class SteeringPage(private val activity: MainActivity) {
             block(),
         )
 
-        // 学习状态卡片（垂直堆叠：状态/副文/进度条/键值摘要/冲突警示/取消行/确认行）
         val statusPanel = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = Ui.card(activity, 12)
@@ -131,7 +114,6 @@ internal class SteeringPage(private val activity: MainActivity) {
         }
         statusPanel.addView(stSub, block(top = dip(6)))
 
-        // 进度条：外槽圆角 + 内层 ACCENT 按宽度收缩（API16 安全）
         barTrack = FrameLayout(activity).apply {
             background = GradientDrawable().apply {
                 setColor(Ui.TRACK_OFF)
@@ -172,7 +154,6 @@ internal class SteeringPage(private val activity: MainActivity) {
         }
         statusPanel.addView(conflictNote, block(top = dip(12)))
 
-        // 取消学习行（listening 态显示）
         cancelRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
@@ -183,7 +164,6 @@ internal class SteeringPage(private val activity: MainActivity) {
         }
         statusPanel.addView(cancelRow, block(top = dip(14)))
 
-        // 确认行（confirm 态显示）：取消=重新监听 / 确认=绑定落盘
         confirmRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
@@ -230,14 +210,12 @@ internal class SteeringPage(private val activity: MainActivity) {
         column.addView(sectionLabel("学习状态"), block(top = dip(12), bottom = dip(6)))
         column.addView(statusPanel, block(bottom = dip(14)))
 
-        // 6 个键位行（entryRow 同款行式卡片）
         listContainer = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
         column.addView(sectionLabel("学习键位"), block(bottom = dip(6)))
         column.addView(listContainer, block(bottom = dip(14)))
 
-        // 清除全部
         column.addView(
             LinearLayout(activity).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -255,7 +233,6 @@ internal class SteeringPage(private val activity: MainActivity) {
             block(bottom = dip(14)),
         )
 
-        // 观察记录卡（多行等宽文本）
         point = View(activity).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
@@ -297,13 +274,11 @@ internal class SteeringPage(private val activity: MainActivity) {
 
         renderList()
         return ScrollView(activity).apply {
-            // 1.1.1 UI：背景与其他页统一为 Ui.BG（此前裸用窗口黑底，观感偏黑不一致）。
+
             setBackgroundColor(Ui.BG)
             addView(column, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
         }
     }
-
-    // ---------- 状态机 ----------
 
     private fun resetIdle() {
         state = "home"
@@ -322,7 +297,6 @@ internal class SteeringPage(private val activity: MainActivity) {
         renderList()
     }
 
-    /** 重画 6 个键位行（entryRow 同款：操作名+绑定摘要 ｜ 清除 ｜ 学习/重学）。 */
     private fun renderList() {
         val container = listContainer ?: return
         container.removeAllViews()
@@ -358,7 +332,7 @@ internal class SteeringPage(private val activity: MainActivity) {
                         },
                         LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                     )
-                    // 1 对 1 清除：只删该键位的绑定（学习错了随时复位）。
+
                     if (binding != null) {
                         addView(
                             outlineButton("清除") { confirmClearOne(op, label) },
@@ -388,7 +362,6 @@ internal class SteeringPage(private val activity: MainActivity) {
             .show()
     }
 
-    /** 1 对 1 清除单个键位的绑定。 */
     private fun confirmClearOne(op: String, label: String) {
         AppDialog.Builder(activity)
             .setTitle("清除绑定")
@@ -429,7 +402,6 @@ internal class SteeringPage(private val activity: MainActivity) {
         cancelRow?.visibility = if (!show && state == "listening") View.VISIBLE else View.GONE
     }
 
-    /** 监听态：状态卡片大字+进度条+取消按钮；两路抓取（管线 + 本地 KeyEvent），先到先得。 */
     private fun beginListen(op: String) {
         val label = labelOf(op)
         stopCountdown()
@@ -463,7 +435,6 @@ internal class SteeringPage(private val activity: MainActivity) {
         renderList()
     }
 
-    /** 20 秒学习倒计时：进度条逐步收缩；到点停监听回待机。 */
     private fun startCountdown(label: String) {
         countdownRemain = 20
         val task = object : Runnable {
@@ -509,17 +480,12 @@ internal class SteeringPage(private val activity: MainActivity) {
         countdownTask = null
     }
 
-    /** 监视区观察记录：保留最近 6 行。 */
     private fun appendWatch(line: String) {
         if (watchLines.size >= 6) watchLines.removeFirst()
         watchLines.addLast(line)
         watchText?.text = watchLines.joinToString("\n")
     }
 
-    /**
-     * 捕获到按键（两路先到先得）；keyCode=0 是广播订阅提示不算按键。
-     * confirm 态页内确认：状态卡片显示键位摘要 + 冲突警示 + 取消/确认按钮。
-     */
     private fun onCaptured(key: SteeringObservedKey) {
         if (key.keyCode == 0) return
         if (state != "listening") return
@@ -563,7 +529,6 @@ internal class SteeringPage(private val activity: MainActivity) {
         else -> "日志"
     }
 
-    /** 落盘：替换同键位旧绑定（冲突覆盖时另删被冲突键位），JSON 结构与上游同构。 */
     private fun applyBinding(candidate: SteeringBinding, removeOperation: String) {
         val kept = SteeringStore.loadEnabled(activity)?.bindings
             ?.filter { it.operation != removeOperation && it.operation != candidate.operation }
@@ -584,9 +549,6 @@ internal class SteeringPage(private val activity: MainActivity) {
         }
     }
 
-    // ---------- 生命周期 ----------
-
-    /** 本地 KeyEvent 捕获（MainActivity.onKeyDown 分发）：仅监听态消费。 */
     fun consumeKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
         val hook = localKeyHook
         if (hook != null && event != null && event.repeatCount == 0 && keyCode in localLearnableKeys) {
@@ -596,15 +558,12 @@ internal class SteeringPage(private val activity: MainActivity) {
         return false
     }
 
-    /** 页面离开（切页/返回键）时调用：停倒计时/停监听/复位抑制。 */
     fun cleanup() {
         stopCountdown()
         localKeyHook = null
         LiteSteeringKeys.stopLearning(learningOwner)
         LiteSteeringKeys.setUiSuppressed(false)
     }
-
-    // ---------- UI 辅助（与设置页同款） ----------
 
     private fun dip(value: Int): Int = Ui.dip(activity, value)
 

@@ -1,30 +1,4 @@
-// vc193：FE6 root 语音流路径取证 + 多档回落矩阵。
-//
-// 背景（日志 20261028-174703，vc192 分析 工程文档/日志分析-20261028-FE6-vc192-Siri断链.md）：
-// FE6 有线 Siri 的麦克风上行有两种互斥失效形态，现有代码只能探测其中一种：
-//   α「读到全零」 v1.1.3/v1.1.9 共 4 次 first packet 成功，但 level window peak=0
-//   β「读阻塞」   v1.2.x 起 first packet 与 level window 双零，无 error、无 zero-read
-// β 形态在 AudioRecord 语义下既不是错误码也不是 0 字节，采集线程永远卡在第一帧 ——
-// 现有 zeroReadStreak / peak==0 两个自愈器都触发不了，日志里只剩一句 uplink started。
-//
-// 本探针用 root 拿底层证据（App 层已到顶）：
-//   B1 节点拓扑   /proc/asound/cards|pcm + /dev/snd 列表（有几路 capture）
-//   B2 当前占用   /proc/asound/card*/pcm*c/sub0/status 的 RUNNING/owner_pid ← 决定性
-//   B3 AudioFlinger 输入线程是否 active、client 是谁
-//   B4 QG/ECARX 语音策略、属性、候选占用包
-//   B5 mixer 增益与静音位（tinymix 全量 dump，宿主侧过滤）
-//   C  L0..L6 AudioRecord 矩阵（8 档源×率×声道，独立线程 + 超时 stop 唤醒阻塞读）
-//      R1 root PCM 直采（自带 diplay-pcmcap，绕开 AudioFlinger）
-//      R2 停占用者后重测 L0    R3 解 mic-mute 后重测 L0
-//
-// 纪律（沿用项目既有裁决）：
-//  · su 一律「写脚本 + 单条短命令 sh <path>」并自报 uid：T3 鼎微 SuperSU 对含管道/
-//    分号的长命令串静默降权（vc100 定案，见 RootNcmReclaimer 头注释）。ECARX 的 su
-//    实现无样本，一律按「可能降权」处理，uid≠0 立即终止整轮。
-//  · su -c 内不写管道/重定向：老 ROM（T3 toybox 实锤）管道失效，一律全量拉回宿主侧过滤。
-//  · R2/R3 是写操作，必须由用户在设置页显式勾选授权，且只碰白名单目标、只记改前值。
-//  · 全程只写 App 外部私有目录（getExternalFilesDir，免运行时权限）+ LiteLog，
-//    不依赖 /sdcard 写权限（targetSdk 34 + api22 上运行期授权不可控）。
+
 package com.shilapi.diplay.lite
 
 import android.content.Context
@@ -48,46 +22,36 @@ import java.util.concurrent.atomic.AtomicReference
 
 internal object Fe6VoiceProbe {
 
-    /** 与其它探针统一走 LiteLog，tag 固定为 micprobe，便于日志仓 grep。 */
     private const val TAG = "micprobe"
 
     private const val SU_TIMEOUT_MILLIS = 8_000L
     private const val MATRIX_SECONDS = 3
-    /** read 超时后留给 stop() 唤醒阻塞读的窗口：太短会误判 BLOCKED。 */
+
     private const val MATRIX_STOP_GRACE_MILLIS = 1_200L
-    /** vc194：AudioRecord 构造超时。MTK HAL openInputStream 死等时必须在 4s 内放弃。 */
+
     private const val OPEN_TIMEOUT_MILLIS = 4_000L
-    /** vc194：stop+release 的限时（跑在守护线程，绝不阻塞体检线程）。 */
+
     private const val CLOSE_DEADLINE_MILLIS = 1_500L
-    /** vc194：整个体检的硬上限。超时强制释放并复位，防止僵尸 AudioRecord 占住正式 Siri 的麦克风。 */
-    /**
-     * vc195：体检总看门狗从 180s 提到 **600s**。
-     *
-     * vc194 的 180s 是按当时流程算的；vc195 加了 R1a 三段扫描（最多 3×75s）+
-     * R1b 四个节点真采 + 能读档复采，正常路径就要 180~240s，180s 会把它半路掐断。
-     * 这个看门狗的作用是「防僵尸 AudioRecord 占住麦克风」，不是催命，宁宽勿紧。
-     */
+
     private const val SCAN_WATCHDOG_MILLIS = 600_000L
-    /** vc194：progress 心跳落日志间隔（卡死时靠它定位阶段）。 */
+
     private const val HEARTBEAT_MILLIS = 5_000L
-    /** vc195：两轮采样都必须落在 MATRIX_SECONDS(3s) 采集窗内（vc194 的 1.5s/7s 第二轮已跑出窗）。 */
+
     private const val CAPTURE_SAMPLE_DELAY_MILLIS = 1_000L
-    /** vc195：第二轮相对第一轮的间隔（累计 2.2s，仍在 3s 窗内）。 */
+
     private const val CAPTURE_SAMPLE_GAP_MILLIS = 1_200L
     private const val CAPTURE_SAMPLE_ROUNDS = 2
-    /** vc194：等采集期采样器收尾的上限。 */
+
     private const val CAPTURE_SAMPLE_WAIT_MILLIS = 20_000L
 
-    /** vc195：R1a 每段（8 个节点）的时限。8×(open4+alarm) 留足余量。 */
     private const val R1_SCAN_SEGMENT_TIMEOUT_MILLIS = 75_000L
-    /** vc195：R1b 单个节点真采的时限（采集窗口 + alarm 硬超时余量）。 */
+
     private const val R1_CAPTURE_TIMEOUT_MILLIS = 30_000L
-    /** vc195：R1b 最多试几个节点（按 aif3→aif4→其余 排序后取前 N）。 */
+
     private const val R1_MAX_NODES = 4
-    /** vc195：R1 每次真采的秒数。2s 足够听见「喂」一声，又不至于拖长体检。 */
+
     private const val R1_SECONDS = 2
 
-    // ── 供设置页轮询的状态（全部 volatile，探针线程写、UI 线程读）──
     @Volatile var running: Boolean = false
         private set
     @Volatile var lastConclusion: String = "-"
@@ -96,31 +60,22 @@ internal object Fe6VoiceProbe {
         private set
     @Volatile var progress: String = ""
         private set
-    /** vc194：看门狗已强制中止本次体检（后续阶段应尽快退出）。 */
+
     @Volatile var aborted: Boolean = false
         private set
 
-    /** 体检结果块（设置页直接显示多行，含 root 状态与矩阵摘要）。 */
     @Volatile var summary: String = "尚未体检"
         private set
 
     private val reportLines = ArrayList<String>()
     private val reportLock = Any()
 
-    // vc194：采集期快照（B5T/B2T）由守护线程写、体检线程读
     @Volatile private var duringMixer: String = ""
     @Volatile private var duringOccupancy: String = ""
     @Volatile private var samplerRef: Thread? = null
-    /** vc194：看门狗代际。正常结束时自增，看门狗据此退出。 */
+
     private final val scanGeneration = java.util.concurrent.atomic.AtomicLong(0)
 
-    /**
-     * F5：体检总看门狗（180s 硬上限）+ F6 心跳。
-     *
-     * vc193 实测：矩阵卡死后 `running` 长真、体检线程永久持有 AudioRecord，
-     * 用户随后连 CarPlay 时这个僵尸录音可能仍占着 input，直接威胁正式 Siri 路径。
-     * 这里保证无论卡在哪，到点都复位 `running` 并落 ABORT，UI 可再次操作。
-     */
     private fun startScanWatchdog(onUpdate: (String) -> Unit) {
         val generation = scanGeneration.incrementAndGet()
         val dog = Thread({
@@ -132,7 +87,7 @@ internal object Fe6VoiceProbe {
                 if (left <= 0) break
                 runCatching { Thread.sleep(minOf(HEARTBEAT_MILLIS, left)) }
                 if (scanGeneration.get() != generation || !running) return@Thread
-                // F6：心跳落日志，卡死时能反推停在哪一段
+
                 val stage = progress.ifEmpty { "…" }
                 report("HEARTBEAT left=${(deadline - SystemClock.elapsedRealtime()) / 1000}s stage=$stage")
             }
@@ -153,16 +108,6 @@ internal object Fe6VoiceProbe {
         runCatching { samplerRef?.interrupt() }
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // 对外入口
-    // ─────────────────────────────────────────────────────────────────────
-
-    /**
-     * 一键体检：B（拓扑取证）+ C（矩阵）。约 40~80s，必须在独立线程调用。
-     *
-     * @param allowWrite 用户显式授权 R2（停占用者）/ R3（解 mic-mute）。false 时两档 SKIP。
-     * @param onUpdate    每完成一段回调一次（UI 线程安全由调用方负责，设置页用 runOnUiThread）。
-     */
     fun runFullScan(context: Context, allowWrite: Boolean, onUpdate: (String) -> Unit) {
         if (!startGuard(onUpdate)) return
         startScanWatchdog(onUpdate)
@@ -174,7 +119,6 @@ internal object Fe6VoiceProbe {
             report("BEGIN version=${BuildConfig.VERSION_NAME} vc=${BuildConfig.VERSION_CODE} " +
                 "abi=${abi()} sdk=${Build.VERSION.SDK_INT} ts=$started")
 
-            // ── 层 B ──
             val su = probeSu()
             lastSuState = su
             emit(onUpdate, "root 状态：$su")
@@ -192,14 +136,9 @@ internal object Fe6VoiceProbe {
             reportStage("B3", onUpdate) { collectAudioFlinger() }
             val b5 = reportStage("B5", onUpdate) { collectMixer() }
 
-            // ── 层 C：矩阵 → 选最能读的档 → 对它做采集期 mixer 快照 → root 档 ──
             val matrix = runAudioRecordMatrix(onUpdate)
             val bestTier = bestProbeTier(matrix)
-            // vc195 G3：采样窗口必须落在**真正出数据的那一档**上。
-            // vc194 把采样器挂在矩阵开头（1.5s / 7s），两次快照都落在 L0/L1 —— 而 L0/L1
-            // 在 FE6 上是 blocked 档，压根没有有效流。于是拿到「mixer 纹丝不动」，还被写成了
-            // 「【定案】HAL 没配 ADC」；唯一能读的 L6 期间一次采样都没有。
-            // 现在：先跑完矩阵 → 挑出能读的档 → 在这一档采集时抓 B5T。
+
             startCaptureSampler(bestTier, onUpdate)
             val bestSnapshot = probeOneTier(bestTier)
             report("MATRIX ${bestTier.name}-snapshot $bestSnapshot")
@@ -223,8 +162,7 @@ internal object Fe6VoiceProbe {
                     emit(onUpdate, "R2 跳过：B2/B4 未识别出可白名单停用的占用者")
                     report("R2 SKIP no whitelist occupant")
                 }
-                // vc195：R3 的目标必须来自**R3 时刻的新鲜 dump**。vc194 拿体检开头的 b5
-                // 选目标，重跑时会看到上次已改过的值（MIC Input Volume 已是 10）从而漏判。
+
                 val preR3 = reportStage("B5R", onUpdate) { collectMixer("B5R") }
                 val beforeValues = mixerValueMap(preR3)
                 val r3Targets = pickR3Targets(preR3)
@@ -255,7 +193,6 @@ internal object Fe6VoiceProbe {
         }
     }
 
-    /** 只做 root 拓扑侦察（约 8s）：不出矩阵，适合先确认 root 与节点/占用。 */
     fun runTopologyOnly(context: Context, onUpdate: (String) -> Unit) {
         if (!startGuard(onUpdate)) return
         val app = context.applicationContext
@@ -316,11 +253,6 @@ internal object Fe6VoiceProbe {
         return text
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // root 执行：写脚本 + 单条短命令 + uid 自报
-    // ─────────────────────────────────────────────────────────────────────
-
-    /** su 可用性：短命令即可，不需要脚本。返回 "uid=0" 或失败描述。 */
     private fun probeSu(): String {
         val out = suExec("id", 5_000L).trim()
         return when {
@@ -330,10 +262,6 @@ internal object Fe6VoiceProbe {
         }
     }
 
-    /**
-     * 把脚本写到私有 filesDir 再 `su -c "sh <path>"`。
-     * 理由见文件头纪律：T3 SuperSU 对长命令串静默降权，脚本文件模式是唯一稳定用法。
-     */
     private fun runSuScript(context: Context, name: String, body: String, timeoutMillis: Long): String {
         val path = File(context.filesDir, "micprobe-$name.sh")
         return try {
@@ -345,14 +273,6 @@ internal object Fe6VoiceProbe {
         }
     }
 
-    /**
-     * 执行 su 命令，pump 线程收输出，超时强杀。
-     *
-     * vc199：改为转调 [SuShell]（全项目唯一实现）。本文件原先是「轮询 exitValue」的
-     * 正确写法，但 vc198 在 `Fe6RootMicSource` 里另写了一份 `waitFor(timeout, unit)`
-     * （API 26+）导致 root 探测全灭 —— 三份分叉就是根因，现在统一。
-     * 语义保持不变：stderr 并在 stdout 里一起返回。
-     */
     private fun suExec(command: String, timeoutMillis: Long = SU_TIMEOUT_MILLIS): String {
         val result = SuShell.su(command, timeoutMillis, mergeError = true)
         if (result.waitError != null) {
@@ -364,10 +284,6 @@ internal object Fe6VoiceProbe {
         }
         return result.stdout.trim()
     }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // 层 B：五组取证
-    // ─────────────────────────────────────────────────────────────────────
 
     private fun collectTopology(): String {
         val ctx = appCtx() ?: return "".also { report("[B1] no app context") }
@@ -388,14 +304,6 @@ internal object Fe6VoiceProbe {
         return out
     }
 
-    /**
-     * B2：当前 PCM 占用。
-     *
-     * vc193 教训（实测 20261028-190537，B2 只有 57 chars 空转）：原实现硬编码
-     * `card0-3 / device0-3`，但 **Linux 的 substream 目录只在流运行时才存在**，
-     * 车机空闲时 `/proc/asound/card0/pcm1c/sub0/` 整个不出现，`[ -f ]` 全部为假。
-     * vc194 改 glob 遍历真实存在的目录，并把「扫到几个」也落日志，空结果可自证。
-     */
     private fun collectOccupancy(tag: String = "B2"): String {
         val ctx = appCtx() ?: return "".also { report("[$tag] no app context") }
         val body = """
@@ -454,7 +362,7 @@ internal object Fe6VoiceProbe {
             echo "[B4] done"
         """.trimIndent()
         val raw = runSuScript(ctx, "b4", body, 15_000L)
-        // 全量拉回宿主侧过滤：老 ROM 的 su 内管道不可用（T3 实锤）。
+
         var section = ""
         val kept = ArrayList<String>()
         raw.lineSequence().forEach { line ->
@@ -498,7 +406,6 @@ internal object Fe6VoiceProbe {
         return kept.joinToString("\n")
     }
 
-    /** B5：mixer 增益与静音位全量 dump（宿主侧过滤）。tag 可换（B5T = 采集期快照）。 */
     private fun collectMixer(tag: String = "B5"): String {
         val out = suExec("tinymix", 10_000L)
         if (out.isEmpty()) {
@@ -518,16 +425,6 @@ internal object Fe6VoiceProbe {
         return filtered.joinToString("\n")
     }
 
-    /**
-     * F3：L0 采集**进行中**再抓一次 mixer + 占用（tag B5T/B2T），与空闲态 B5/B2 对比。
-     *
-     * 这是全案定性的最后一步：FE6 空闲态 `MIC Input Volume=0` + `Audio_ADC_x_Switch=Off`
-     * 可能只是省电默认。**只有采集期间的值才有判据力**：
-     *   · 采集中被 HAL 调上去了 → 空闲快照是假象，问题在 AudioFlinger 以上
-     *   · 采集中纹丝不动     → ECARX HAL 根本没为第三方 input 配 CSM/ADC（定案）
-     *
-     * 用法：矩阵开跑前 [startCaptureSampler]，矩阵跑完后 [awaitCaptureSampler] 取结果。
-     */
     private fun startCaptureSampler(target: Tier, onUpdate: (String) -> Unit) {
         duringMixer = ""
         duringOccupancy = ""
@@ -555,14 +452,12 @@ internal object Fe6VoiceProbe {
         )
     }
 
-    /** 等采集期采样器收尾（限时，采样器是守护线程，卡住也不拖体检）。 */
     private fun awaitCaptureSampler() {
         val sampler = samplerRef ?: return
         runCatching { sampler.join(CAPTURE_SAMPLE_WAIT_MILLIS) }
         samplerRef = null
     }
 
-    /** 比较空闲态与采集期的 mixer，只输出**有变化**的行（无变化即铁证）。 */
     private fun mixerDiff(idle: String, during: String): String {
         if (during.isBlank()) return "B5T 无数据（采样器未完成或 tinymix 失败）"
         val before = mixerValueMap(idle)
@@ -582,22 +477,8 @@ internal object Fe6VoiceProbe {
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // 层 C：AudioRecord 矩阵
-    // ─────────────────────────────────────────────────────────────────────
-
     private data class Tier(val name: String, val source: Int, val rate: Int, val channels: Int)
 
-    /**
-     * vc196：矩阵补 24000Hz 与 stereo 档。
-     *
-     * L0–L6 保持原样（与 vc194/vc195 日志逐档可比，`L6=源0/44.1k` 的历史结论不作废）；
-     * L7–L12 是本次新增，针对 vc195 暴露的两个盲点：
-     * - **真实业务档是 `源6/24000`**（vc195 实测首包 `body=960B = 24k×1ch×20ms×2B`），
-     *   而旧矩阵只有 48k/16k/44.1k ⇒ 源 6 被整片误判成 `BLOCKED`，R3 复测落错档。
-     * - **车机自己的录音进程以 `16000/2ch` 吃 `pcm1c`(aif3)**，而旧矩阵**全是 mono**
-     *   ⇒ 27 个版本从未试过 stereo。
-     */
     private fun tiers(): List<Tier> = listOf(
         Tier("L0", MediaRecorder.AudioSource.VOICE_RECOGNITION, 48_000, 1),
         Tier("L1", MediaRecorder.AudioSource.VOICE_RECOGNITION, 16_000, 1),
@@ -606,16 +487,15 @@ internal object Fe6VoiceProbe {
         Tier("L4", MediaRecorder.AudioSource.CAMCORDER, 48_000, 1),
         Tier("L5", MediaRecorder.AudioSource.VOICE_COMMUNICATION, 48_000, 1),
         Tier("L6", MediaRecorder.AudioSource.DEFAULT, 44_100, 1),
-        // ── vc196 新增 ────────────────────────────────────────────────────
-        Tier("L7", MediaRecorder.AudioSource.VOICE_RECOGNITION, 24_000, 1),  // 真实业务档
-        Tier("L8", MediaRecorder.AudioSource.VOICE_RECOGNITION, 24_000, 2),  // 最强候选
-        Tier("L9", MediaRecorder.AudioSource.VOICE_RECOGNITION, 16_000, 2),  // 车机 pid3191 档
+
+        Tier("L7", MediaRecorder.AudioSource.VOICE_RECOGNITION, 24_000, 1),
+        Tier("L8", MediaRecorder.AudioSource.VOICE_RECOGNITION, 24_000, 2),
+        Tier("L9", MediaRecorder.AudioSource.VOICE_RECOGNITION, 16_000, 2),
         Tier("L10", MediaRecorder.AudioSource.DEFAULT, 16_000, 2),
         Tier("L11", MediaRecorder.AudioSource.MIC, 24_000, 1),
         Tier("L12", MediaRecorder.AudioSource.VOICE_COMMUNICATION, 24_000, 1),
     )
 
-    /** 跑完全部 AudioRecord 矩阵档（vc196 起 13 档），返回逐档结果文本（同时写进 report）。 */
     private fun runAudioRecordMatrix(onUpdate: (String) -> Unit): String {
         val sb = StringBuilder()
         val all = tiers()
@@ -627,7 +507,7 @@ internal object Fe6VoiceProbe {
                 break
             }
             progress = "矩阵 ${tier.name}（${index + 1}/${all.size}）采集中…"
-            // vc194：**进入即落日志**。vc193 卡死时一行 MATRIX 都没有，全靠 B5 时间戳反推。
+
             report("MATRIX_ENTER ${tier.name} src=${tier.source} rate=${tier.rate} ch=${tier.channels}")
             val tierStart = SystemClock.elapsedRealtime()
             val line = probeOneTier(tier)
@@ -640,22 +520,6 @@ internal object Fe6VoiceProbe {
         return sb.toString()
     }
 
-    /**
-     * 单档探测。**vc194 重写：把「构造」「startRecording」「read」全部纳入超时保护。**
-     *
-     * vc193 的致命缺陷（实测 20261028-190537 日志，B5 之后 685s 零日志、MATRIX 0 条）：
-     * `AudioRecord(...)` 构造在 executor 外、`record.stop()` 在体检线程同步调用，
-     * 两者都在 `Future.get(超时)` 的保护范围之外。MTK HAL 的 openInputStream 死等时
-     * 就永久阻塞，连「超时」都触发不了 —— 整个体检卡死，层 C 零产出。
-     *
-     * vc194 结构：
-     *   ① 构造跑在 executor 里 → `openFuture.get(OPEN_TIMEOUT)`，超时判 `OPEN_BLOCKED`
-     *      （构造卡死本身就是 β 形态的铁证，比读阻塞更早、更狠）
-     *   ② `startRecording` + read 循环跑在第二步 future → `get(MATRIX_SECONDS)`
-     *   ③ `stop()/release()` 一律丢给独立守护线程 + `join(CLOSE_DEADLINE)`，
-     *      **绝不在体检线程上调用**，HAL 死锁也拖不住主流程
-     *   ④ 任何一步超时都落一行带 `stage=` 的 verdict，卡住也能定位到阶段
-     */
     private fun probeOneTier(tier: Tier): String {
         val mask = if (tier.channels >= 2) {
             AudioFormat.CHANNEL_IN_STEREO
@@ -679,7 +543,6 @@ internal object Fe6VoiceProbe {
         var startBlocked = false
         var startMs = -1L
 
-        // ── 第一步：构造（可阻塞，务必限时）──
         val openStart = SystemClock.elapsedRealtime()
         val openFuture: Future<Unit> = executor.submit(Callable {
             val rec = AudioRecord(
@@ -704,7 +567,7 @@ internal object Fe6VoiceProbe {
         if (openBlocked) {
             report("MATRIX_OPEN_BLOCKED ${tier.name} src=${tier.source} rate=${tier.rate} " +
                 "waitedMs=$OPEN_TIMEOUT_MILLIS")
-            // 构造卡在 native 里：没有对象可 stop，只能放弃这个 executor 线程（守护性质，不阻退出）
+
             runCatching { holder.get()?.let { closeRecordWithDeadline(it) } }
             runCatching { executor.shutdownNow() }
             return "${tier.name} verdict=OPEN_BLOCKED src=${tier.source} rate=${tier.rate} " +
@@ -732,7 +595,6 @@ internal object Fe6VoiceProbe {
                 "note=\"STATE_UNINITIALIZED\""
         }
 
-        // ── 第二步：startRecording + read 循环 ──
         val startedAt = SystemClock.elapsedRealtime()
         var readCalls = 0
         var bytes = 0L
@@ -766,22 +628,16 @@ internal object Fe6VoiceProbe {
             blocked = true
             if (startMs < 0) startBlocked = true
         } catch (_: Throwable) {
-            // read 抛异常（部分 ROM 在 stop 时抛 IllegalStateException）：按读结束处理
+
         } finally {
-            // ③ 限时关闭：独立守护线程，HAL 死锁也拖不住体检主流程
+
             closeRecordWithDeadline(record)
             runCatching { readFuture.cancel(true) }
             runCatching { executor.shutdownNow() }
         }
 
         val elapsed = SystemClock.elapsedRealtime() - startedAt
-        // vc195 G1：**判据顺序必须「先阻塞、后错误码」**。
-        //
-        // vc194 实测把 L0-L5 六档全部判成 READ_FAIL，其实是 BLOCKED：read 阻塞在 HAL →
-        // 宿主侧 Future 超时 → 我们调 stop() 打断它 → **被打断的 read 返回 -3**
-        // (ERROR_INVALID_OPERATION)。而 vc194 的 `when` 里 `readError < 0` 排在最前，
-        // 于是「卡死」被记成「读失败」，结论方向完全带偏（听着像参数被 HAL 拒绝）。
-        // 铁证：那六行 elapsedMs 恒为 5701ms、readCalls=0、blocked=true。
+
         val closeArtifact = blocked && readError < 0
         val verdict = when {
             startBlocked -> "START_BLOCKED"
@@ -798,11 +654,6 @@ internal object Fe6VoiceProbe {
             "elapsedMs=$elapsed readError=$readError blocked=$blocked closeArtifact=$closeArtifact"
     }
 
-    /**
-     * 限时 stop+release。**绝不能在体检线程直接调 `record.stop()`** ——
-     * api22/MTK 的 stop 拿不到 AudioFlinger 锁时会死等，vc193 就是这样卡死的。
-     * 这里丢给守护线程，主线程只等 deadline，超时就放弃（线程泄漏好过整机体检卡死）。
-     */
     private fun closeRecordWithDeadline(record: AudioRecord, deadlineMillis: Long = CLOSE_DEADLINE_MILLIS) {
         val closer = Thread({
             runCatching { record.stop() }
@@ -829,29 +680,6 @@ internal object Fe6VoiceProbe {
         return peak
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // 层 C：root 三档
-    // ─────────────────────────────────────────────────────────────────────
-
-    /**
-     * R1：root PCM 直采 —— 全套实验里**唯一能回答「物理麦有没有音」**的一档。
-     *
-     * vc195 重做。vc194 实测现象：`R1 probe stdout=BEGIN version=1 rate=48000 ch=1` 之后
-     * 40 秒一个字都没有，被 suExec 超时杀掉，于是报「二进制未能运行」。
-     * 真因不是没执行（BEGIN 出来了），而是**没刷出来**：v1 只有 BEGIN 那行 fflush，
-     * 其余 printf 全留在 stdio 的 4KB 全缓冲里，进程被杀时整块丢失。
-     * 同时 v1 的 open/START/read 都没有硬超时，一旦卡在 ioctl 上，
-     * 循环头的 `now_ms() < deadline` 检查根本轮不到执行。
-     *
-     * v2 二进制（auth/tinycap/src/diplay_pcmcap.c）改了：stdout 无缓冲 + 每阶段 alarm()
-     * 硬超时（SIGALRM 里直接 write 打 `TIMEOUT stage=xxx`）+ open 用 O_NONBLOCK 取 fd。
-     *
-     * 本函数分三步，**任何一步拿到答案就停**：
-     *   R1a `-S` 设备扫描 —— 只 open+hw_params，快速答「哪些采集节点、什么参数能用」
-     *   R1b 对可用节点真采 2s —— 答「能读出什么」（peak>0 = 物理麦有音）
-     *   R1c 系统 `/system/bin/tinycap` 交叉对照 —— 换实现再问一遍，
-     *       排除「自研二进制有问题」这一嫌疑（FE6 实测该工具存在）
-     */
     private fun probeRootCapture(context: Context, dir: File, onUpdate: (String) -> Unit): String {
         progress = "R1 root 直采…"
         val assetName = "tinycap/diplay-pcmcap-${abi()}"
@@ -877,24 +705,11 @@ internal object Fe6VoiceProbe {
             return "R1 verdict=SKIP note=\"copy failed\""
         }
 
-        // ── R1a：设备扫描（只 open + hw_params，不 start 不 read）──
-        // vc195：**分段扫**。FE6 有 23 个采集节点，一次扫完一旦前面几个节点卡在 ioctl，
-        // 整轮被 suExec 超时杀掉就什么都不剩。按 8 个一段跑，某段超时不影响其它段。
-        //
-        // vc199：**参数不能写死 48000/1ch**。vc198 那次 17 个节点全是
-        // `open=ok pversion=ok hw=fail errno=22` —— EINVAL 不是权限问题（open 全过了），
-        // 是 hw_params 的参数与节点能力不匹配：FE6 的 aif3/aif4 实物是
-        // `S16_LE / 2ch / 16000Hz`（`/proc/asound/card0/pcm1c/sub0` 实证），
-        // 拿 48000/1ch 去配必然 EINVAL，于是误判成「直采不通」。
-        //
-        // 现在的顺序：**先只用实物参数 16000/2ch 扫一遍**（正常 3 段 ≈3 秒就完），
-        // 一个都不通才补试 48000/1 → 24000/1 → 16000/1。既不白白拖长体检，
-        // 也不会因为参数不对就断言「直采不通」。
         progress = "R1a 采集节点扫描…"
         emit(onUpdate, "R1a 扫描采集节点（先 16000Hz/2ch，分 3 段）…")
         val scanSpecs = listOf(
-            intArrayOf(16_000, 2),   // FE6 实物参数（pcm1c / pcm16c 实证）
-            intArrayOf(48_000, 1),   // 全历史唯一出过真音的参数（1.1.3，peak=2118）
+            intArrayOf(16_000, 2),
+            intArrayOf(48_000, 1),
             intArrayOf(24_000, 1),
             intArrayOf(16_000, 1),
         )
@@ -905,7 +720,7 @@ internal object Fe6VoiceProbe {
         for ((specIndex, spec) in scanSpecs.withIndex()) {
             val scanBuf = StringBuilder()
             for (start in listOf(0, 8, 16)) {
-                suExec("pkill diplay-pcmcap", 3_000L)   // 清上一段可能残留的僵尸（su 被杀不等于子进程死）
+                suExec("pkill diplay-pcmcap", 3_000L)
                 val out = suExec(
                     "$remote -S -D 0 -d $start -r ${spec[0]} -c ${spec[1]}",
                     R1_SCAN_SEGMENT_TIMEOUT_MILLIS,
@@ -958,7 +773,6 @@ internal object Fe6VoiceProbe {
             return "R1 verdict=NO_NODE hwOk=0 stall=${allStalls.size} note=\"$note\""
         }
 
-        // ── R1b：按优先级真采 ──
         val ordered = orderCaptureNodes(hwOk)
         report("R1B_ORDER ${ordered.joinToString(",") { "c${it.first}d${it.second}" }}")
         var okLine = ""
@@ -966,7 +780,7 @@ internal object Fe6VoiceProbe {
         var blockedLine = ""
         val wavs = ArrayList<String>()
         for ((c, d) in ordered.take(R1_MAX_NODES)) {
-            // vc199：必须用 R1a 命中的那组参数去采 —— 用别的参数会被 hw_params 拒掉（EINVAL）。
+
             val node = hwNodes[c to d] ?: CaptureNode(c, d, usedSpec[0], usedSpec[1])
             progress = "R1b 直采 card$c/device$d…"
             emit(
@@ -1007,14 +821,13 @@ internal object Fe6VoiceProbe {
                 else -> Unit
             }
         }
-        // root 造的 WAV 归 app 所有，否则外测和我们自己都取不出来
+
         if (wavs.isNotEmpty()) chownToApp(wavs)
 
-        // ── R1c：系统 tinycap 交叉对照（换实现再问一遍）──
         var sysLine = ""
         if (okLine.isEmpty()) {
             val (c, d) = ordered.first()
-            // vc199：同样用 R1a 命中的参数，别再用写死的 48000/1ch。
+
             val node = hwNodes[c to d] ?: CaptureNode(c, d, usedSpec[0], usedSpec[1])
             val sysWav = File(dir, "r1-sys-c${c}d${d}.wav")
             progress = "R1c 系统 tinycap 交叉…"
@@ -1061,18 +874,6 @@ internal object Fe6VoiceProbe {
         return finalLine
     }
 
-    /**
-     * 节点优先级：FE6 的麦克风主通路是 `ak7738-aif3` = pcmC0D**1**c，
-     * 副通路 `I2S0AWB_Capture ak7738-aif4` = D**16**c。先试这两条，
-     * 再按 card/device 升序兜底 —— 盲目从 D0 开始试会浪费掉大半体检时间在播放侧节点上。
-     */
-    /**
-     * vc199：R1a 命中的「节点 + 可用参数」。
-     *
-     * 为什么必须带着参数走：ALSA 的 `hw_params` 会校验 rate/channels，和节点能力不符
-     * 就返 `EINVAL(22)`。vc198 的 17 个节点全是 `open=ok` 但 `hw=fail errno=22`，
-     * 就是因为扫描段写死了 `48000/1ch`，而 FE6 实物是 `16000/2ch`。
-     */
     private data class CaptureNode(val card: Int, val device: Int, val rate: Int, val channels: Int)
 
     private fun orderCaptureNodes(nodes: List<Pair<Int, Int>>): List<Pair<Int, Int>> {
@@ -1086,14 +887,12 @@ internal object Fe6VoiceProbe {
         )
     }
 
-    /** root 创建的文件归 app 所有，否则 App 读不到自己 filesDir 里 root 写的 WAV。 */
     private fun chownToApp(paths: List<String>) {
         val uid = Process.myUid()
         val list = paths.joinToString(" ") { "\"$it\"" }
         suExec("chown $uid:$uid $list; chmod 640 $list", 8_000L)
     }
 
-    /** 读 WAV 跳过 44 字节头算 peak 与数据字节数。失败返回 0 to 0。 */
     private fun peakOfWav(file: File): Pair<Int, Long> {
         if (!file.exists() || file.length() <= 44L) return 0 to 0L
         return try {
@@ -1121,13 +920,6 @@ internal object Fe6VoiceProbe {
         }
     }
 
-    /**
-     * R2：停掉白名单占用者后重测。只碰语音类包。
-     *
-     * vc195 G2：重测档从 `tiers()[0]`（恒 L0）改成**矩阵里最能读的那一档**。
-     * vc194 的 R2/R3 都用 L0 复测，而 L0 在 FE6 上是 blocked 档 ——
-     * 「改动有没有用」这个问题永远得不到回答（改了也是 blocked，看起来像没改对）。
-     */
     private fun attemptStopOccupant(pkg: String, retest: Tier, onUpdate: (String) -> Unit): String {
         progress = "R2 停占用者 $pkg…"
         emit(onUpdate, "R2 停止占用者：$pkg")
@@ -1140,9 +932,6 @@ internal object Fe6VoiceProbe {
         return after
     }
 
-    /** tinymix 单行的控件名与当前值。vc194 修正：vc193 用 `split(',',':','\t').first()`
-     *  取到的是行首编号（"0"），不是控件名 —— 一调就错。
-     *  vc195：前缀放宽到 `[B5R]`/`[B5T]`/`[B5T1]` —— R3 前会重抓一次新鲜 dump。 */
     private fun parseTinymixLine(line: String): Pair<String, String>? {
         val raw = line.replace(Regex("""\[B5[A-Z]?\d?\]"""), "").trim()
         if (raw.isEmpty()) return null
@@ -1152,12 +941,11 @@ internal object Fe6VoiceProbe {
             val value = cols[4].trim()
             return if (name.isEmpty()) null else name to value
         }
-        // 少数 ROM 用空格对齐：拆成「编号 类型 数量 名称… 值」
+
         val m = Regex("""^\d+\s+\w+\s+\d+\s+(.+?)\s{2,}(\S+)$""").find(raw) ?: return null
         return m.groupValues[1].trim() to m.groupValues[2].trim()
     }
 
-    /** 从一次 mixer dump 建「控件名 → 当前值」表（R3 回滚的基准）。 */
     private fun mixerValueMap(dump: String): Map<String, String> {
         val map = LinkedHashMap<String, String>()
         for (line in dump.lineSequence()) {
@@ -1167,13 +955,6 @@ internal object Fe6VoiceProbe {
         return map
     }
 
-    /**
-     * R3 的三类目标（vc194 扩充）。
-     *
-     * vc193 只认「名字含 mic + 含 mute + 值像开启」的控件，**恰好漏掉 FE6 的真凶**：
-     * `MIC Input Volume L/R = 0`（名字里没有 mute）与 `Audio_ADC_1~4_Switch = Off`。
-     * 而且对音量类控件写 0 只会更静音。
-     */
     private enum class R3Kind { CLEAR_MUTE, RAISE_GAIN, ENABLE_ADC }
 
     private data class R3Target(val kind: R3Kind, val name: String)
@@ -1185,14 +966,14 @@ internal object Fe6VoiceProbe {
             val lowName = name.lowercase()
             val lowValue = value.lowercase()
             when {
-                // ① 模拟输入音量为 0：FE6 实测 MIC Input Volume L/R 都是 0
+
                 lowName.contains("mic input volume") && value == "0" ->
                     targets.add(R3Target(R3Kind.RAISE_GAIN, name))
-                // ② ADC 通道未使能：Audio_ADC_1~4_Switch = Off
+
                 lowName.startsWith("audio_adc_") && lowName.endsWith("_switch") &&
                     (lowValue == "off" || value == "0") ->
                     targets.add(R3Target(R3Kind.ENABLE_ADC, name))
-                // ③ 传统 mute 位（原文含义：置 0 = 解除静音）
+
                 lowName.contains("mic") && lowName.contains("mute") &&
                     (value == "1" || lowValue == "on") ->
                     targets.add(R3Target(R3Kind.CLEAR_MUTE, name))
@@ -1201,16 +982,6 @@ internal object Fe6VoiceProbe {
         return targets.distinctBy { it.name }.take(8)
     }
 
-    /**
-     * R3：按类型分派写操作，**每步都记改前值**，目标值绝不盲写。
-     *
-     * vc195 两处修正：
-     *  · G2 复测用 `retest`（矩阵里最能读的档），不再恒用 L0。
-     *  · G4 **写完必须回滚**。vc194 把 FE6 的 `MIC Input Volume L/R` 0→10、
-     *    `Audio_ADC_1~4_Switch` Off→On 之后没有恢复，等于把车机的麦克风前置永久改了一遍
-     *    （外测反馈「车机语音助手变响了」就是这个）。本版测完就还原，
-     *    并把「改前→改后」全量写进报告，需要复现的人照着报告手工执行即可。
-     */
     private fun attemptUnmute(
         targets: List<R3Target>,
         beforeValues: Map<String, String>,
@@ -1219,7 +990,7 @@ internal object Fe6VoiceProbe {
     ): String {
         progress = "R3 解静音/提增益/开 ADC…"
         val mixer = "/system/bin/tinymix"
-        // 回滚清单：(控件名, 恢复值索引字符串)
+
         val rollback = ArrayList<Pair<String, String>>()
         for (target in targets) {
             val detail = suExec("$mixer \"${target.name}\"", 5_000L)
@@ -1230,7 +1001,7 @@ internal object Fe6VoiceProbe {
                 R3Kind.ENABLE_ADC -> enumIndexFor(detail, "On") ?: "1"
                 R3Kind.RAISE_GAIN -> gainMidpoint(detail)
             }
-            // 记改前值：优先用 R3 前的 dump（干净），再用单查详情里的枚举项翻索引
+
             val original = beforeValues[target.name]
             val restore = when {
                 original.isNullOrBlank() -> null
@@ -1248,7 +1019,6 @@ internal object Fe6VoiceProbe {
         report("MATRIX R3-after(retest=${retest.name}) $after")
         emit(onUpdate, "R3 重测 ${retest.name} → ${verdictOf(after)}")
 
-        // ── 回滚 ──
         if (rollback.isNotEmpty()) {
             for ((name, value) in rollback) {
                 val out = suExec("$mixer \"$name\" $value", 5_000L)
@@ -1266,20 +1036,12 @@ internal object Fe6VoiceProbe {
         return after
     }
 
-    /**
-     * 从 tinymix 的控件详情里取枚举项序号（如 "On" → "1"），取不到返回 null。
-     *
-     * vc195 重写：vc194 的做法是把整行拆成 token 再找 "On"，但 FE6 的单查输出形如
-     *   `Audio_ADC_1_Switch	Off	(Off On)`
-     * 整行拆开是 [Audio_ADC_1_Switch, Off, Off, On]，`indexOfFirst("On")` 得到 3 ——
-     * 写进去就是第 4 个枚举项，直接写错。必须**只取最后一对括号里的内容**再拆。
-     */
     private fun enumIndexFor(detail: String, label: String): String? {
         val paren = Regex("""\(([^()]*)\)""").findAll(detail).lastOrNull()?.groupValues?.get(1)?.trim()
         val named = Regex("""(?:Items?|values?)\s*:\s*(.+)""", RegexOption.IGNORE_CASE)
             .find(detail)?.groupValues?.get(1)?.trim()
         val source = named ?: paren ?: return null
-        // 数值型控件会写成 (range 0->15)，不是枚举，别当枚举拆
+
         if (source.lowercase().contains("range")) return null
         val items = (if (source.contains(',') || source.contains('|')) {
             source.split(',', '|')
@@ -1290,13 +1052,6 @@ internal object Fe6VoiceProbe {
         return if (index >= 0) index.toString() else null
     }
 
-    /**
-     * vc195 G2：从矩阵结果里挑「最能读的那一档」给 R2/R3 做复测基准。
-     *
-     * 排序：OK（有真音）> SILENT（能读但全零）> EMPTY > 其余（BLOCKED/READ_FAIL/…）。
-     * 一个能读的都没有时退回 L6 —— vc194 实测 FE6 上只有 L6(DEFAULT/44.1k) 能读出数据，
-     * 恒用 L0 会让「改动有没有用」永远无解。
-     */
     private fun bestProbeTier(matrix: String): Tier {
         val all = tiers()
         val rank = mapOf("OK" to 0, "SILENT" to 1, "EMPTY" to 2)
@@ -1306,7 +1061,7 @@ internal object Fe6VoiceProbe {
             val line = matrix.lineSequence().firstOrNull { it.startsWith("${tier.name} verdict=") }
                 ?: continue
             val v = verdictOf(line)
-            val r = rank[v] ?: continue   // BLOCKED/READ_FAIL/OPEN_FAIL 不参与
+            val r = rank[v] ?: continue
             if (r < bestRank) {
                 bestRank = r
                 best = tier
@@ -1320,7 +1075,6 @@ internal object Fe6VoiceProbe {
         return chosen
     }
 
-    /** 音量类的安全目标值：取 tinymix 报的 min/max 中值；拿不到 range 就用保守的 10。 */
     private fun gainMidpoint(detail: String): String {
         val nums = Regex("""-?\d+""").findAll(detail).mapNotNull { it.value.toIntOrNull() }.toList()
         if (nums.size >= 2) {
@@ -1331,11 +1085,6 @@ internal object Fe6VoiceProbe {
         return "10"
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // 证据解析
-    // ─────────────────────────────────────────────────────────────────────
-
-    /** 从 B4 的包列表里挑一个语音类占用者（白名单关键字，绝不泛指 other）。 */
     private fun pickOccupant(b4: String): String? {
         val candidates = b4.lineSequence()
             .filter { it.startsWith("[B4-pkg]") }
@@ -1365,16 +1114,6 @@ internal object Fe6VoiceProbe {
         return dirs.joinToString("；")
     }
 
-    /**
-     * 结论映射（对应方案 §4.3 的证据→结论表）。
-     *
-     * vc195 G7：**按证据强度分级措辞**。vc194 的体检把「L0/L1 blocked 期间 mixer 没变」
-     * 写成了「【定案】ECARX HAL 根本没为第三方 input 配置 ADC」，这是超范围的断言 ——
-     * 没有流的时候 mixer 不变是必然的。本版只在**采集期确实有数据流过**（bestVerdict 是
-     * SILENT/OK，即读到字节）时才允许用「已证实」，否则一律标「待证实」并说明缺什么证据。
-     *
-     * 优先级：有真音 > 能出音的改动 > 占用 > 阻塞 > 静音 + mixer 证据。
-     */
     private fun conclusionOf(
         matrix: String,
         r1: String,
@@ -1394,7 +1133,7 @@ internal object Fe6VoiceProbe {
         val tierLines = matrix.lineSequence().filter { it.contains("verdict=") }.toList()
         val allBlocked = tierLines.isNotEmpty() && tierLines.all { it.contains("verdict=BLOCKED") }
         val silentCount = tierLines.count { it.contains("verdict=SILENT") }
-        // 采集期快照只有落在「真的读到数据」的档上才有判据力
+
         val diffValid = bestVerdict == "SILENT" || bestVerdict == "OK"
         val adcUntouched = diffValid && b5Diff.contains("完全一致")
         val adcTouched = diffValid && b5Diff.contains("采集期变化")
@@ -1439,10 +1178,6 @@ internal object Fe6VoiceProbe {
         }
     }
 
-    // ─────────────────────────────────────────────────────────────────────
-    // 报告落盘
-    // ─────────────────────────────────────────────────────────────────────
-
     private var appContextRef: Context? = null
 
     private fun appCtx(): Context? = appContextRef
@@ -1450,7 +1185,7 @@ internal object Fe6VoiceProbe {
     private fun reportDir(context: Context, stamp: Long): File {
         appContextRef = context.applicationContext
         val name = "micprobe-" + SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date(stamp))
-        // 外部私有目录：免运行时存储权限（api22 + targetSdk 34 上最稳）
+
         val base = context.getExternalFilesDir(null) ?: context.filesDir
         val dir = File(base, name)
         runCatching { dir.mkdirs() }
@@ -1475,13 +1210,11 @@ internal object Fe6VoiceProbe {
         emit(onUpdate, "体检结束，报告：${file.absolutePath}")
     }
 
-    /** 设置页展示用的紧凑摘要（取关键行，避免整屏滚动）。 */
     private fun buildSummary(text: String): String {
         val su = Regex("""\[B1\] uid=(\d+)""").find(text)?.groupValues?.get(1)
         val matrix = Regex("""MATRIX (L\d verdict=[A-Z_]+)""")
             .findAll(text).map { it.groupValues[1] }.toList()
-        // vc195：R1 行改成了多段拼接（R1b 节点明细 + R1c 系统 tinycap），peak 落在段内，
-        // 旧正则 `R1 verdict=X peak=N` 匹配不到，摘要会显示「未跑」。
+
         val r1Line = text.lineSequence().firstOrNull { it.contains("MATRIX R1 verdict=") } ?: ""
         val r1Verdict = Regex("""R1 verdict=([A-Z_]+)""").find(r1Line)?.groupValues?.get(1) ?: "未跑"
         val r1Peak = Regex("""peak=(\d+)""").find(r1Line)?.groupValues?.get(1) ?: "-"

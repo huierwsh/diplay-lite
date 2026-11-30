@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/** A safe-area rectangle in the activity's current pixel coordinate space. */
 data class SafeAreaRect(
     val left: Int,
     val top: Int,
@@ -26,17 +25,12 @@ data class SafeAreaRect(
     }
 }
 
-/** Resolves activity-space safe areas into the scaled AirPlay display coordinate space. */
 object AirPlaySafeArea {
     fun full(widthPixels: Int, heightPixels: Int): SafeAreaRect {
         require(widthPixels > 0 && heightPixels > 0) { "Activity dimensions must be positive" }
         return SafeAreaRect(0, 0, widthPixels, heightPixels)
     }
 
-    /**
-     * Default editor boundaries are one quarter of the activity from each edge, leaving the middle
-     * half of the activity as the safe area.
-     */
     fun default(widthPixels: Int, heightPixels: Int): SafeAreaRect {
         require(widthPixels > 0 && heightPixels > 0) { "Activity dimensions must be positive" }
         val left = roundFraction(widthPixels, 1, 4).coerceIn(0, widthPixels - 1)
@@ -80,11 +74,6 @@ object AirPlaySafeArea {
         return SafeAreaRect(left, top, right, bottom)
     }
 
-    /**
-     * Converts a safe area stored against the activity size into insets for the scaled AirPlay
-     * display. Coordinates are normalized by axis, so a stored width of 1900/1920 remains 1900/1920
-     * of the negotiated display after the user's display scale has been applied.
-     */
     fun toInsets(
         mapping: SafeAreaRect?,
         activityWidthPixels: Int,
@@ -150,7 +139,6 @@ object AirPlaySafeArea {
         ((value.toLong() * numerator + denominator / 2L) / denominator).toInt()
 }
 
-/** Stable encoding used by the settings store for one activity-size mapping. */
 object SafeAreaCodec {
     fun encode(rect: SafeAreaRect): String =
         listOf(rect.left, rect.top, rect.right, rect.bottom).joinToString(",")

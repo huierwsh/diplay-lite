@@ -8,7 +8,6 @@ import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import com.shilapi.xcertplay.iap2.wire.Iap2ParameterList
 import com.shilapi.xcertplay.iap2.wire.Iap2ProtocolException
 
-/** Reusable entry points for constructing and reading iAP2 CSM bodies. */
 object Iap2Messages {
     inline fun build(
         endpoint: Iap2Endpoint,
@@ -23,7 +22,6 @@ object Iap2Messages {
     fun reader(frame: Iap2Frame): Iap2BodyReader = Iap2BodyReader.of(frame)
 }
 
-/** Parameters carried by the optional `wireless` group of 0x4301. */
 data class Iap2WirelessSessionParameters(
     val ssid: String,
     val passphrase: String,
@@ -50,7 +48,6 @@ data class Iap2ClusterAsset(
     }
 }
 
-/** Typed codec for the high-value CarPlay endpoints. */
 object Iap2CarPlayMessages {
     fun startSession(
         airPlayPort: Int,
@@ -79,12 +76,7 @@ object Iap2CarPlayMessages {
                 group(1) {
                     string(0, it.ssid)
                     string(1, it.passphrase)
-                    // vc274：恢复为无条件发送。vc256 曾把未知信道改成省略该 TLV，2026-11-14
-                    // TS7 热点实测证否：channel 缺省时 0x4301 帧长 168B（含 channel 为 173B，
-                    // 差 4 字节 TLV 头 + 1 字节值），iPhone 收到后 36 秒零连接；同机 vc245 发
-                    // channel=6（默认值兜底）时 0.2 秒即建 TCP。默认值由热点层算好（见
-                    // ManualHotspotManager 的 assumed-2.4g / assumed-5g），本层不做兜底，
-                    // 保证 0x5703 与 0x4301 使用同一个信道值。
+
                     u8(2, it.channel)
                     it.ipAddresses.forEach { address -> string(3, address) }
                     u8(4, it.securityType)
@@ -112,7 +104,6 @@ object Iap2CarPlayMessages {
         return availability(frame.payload)
     }
 
-    /** Decodes an already extracted 0x4300 body without requiring the caller to rebuild a frame. */
     fun availability(payload: ByteArray): Iap2CarPlayAvailability {
         val body = Iap2BodyReader.of(Iap2ParameterList.parse(payload))
         val wired = body.optionalGroup(0)?.let {
@@ -156,7 +147,6 @@ data class Iap2CarPlayAvailability(
     val themeAssets: Iap2AvailabilityState?,
 )
 
-/** Typed codecs for Wi-Fi sharing and Wireless CarPlay notifications. */
 object Iap2WirelessMessages {
     fun accessoryWiFiConfiguration(
         ssid: String,
@@ -210,27 +200,17 @@ object Iap2WirelessMessages {
     }
 }
 
-/** Typed accessory-authentication bodies, including the BAA certificate package layout. */
 object Iap2AuthenticationMessages {
     fun accessoryCertificate(certificate: ByteArray): Iap2Frame =
         Iap2Messages.build(Iap2Endpoints.AUTHENTICATION_CERTIFICATE) {
             bytes(0, certificate)
         }
 
-    /**
-     * Wraps an already encoded 0xAA01 body, as returned by the remote MFi/BAA transport.
-     * The body is parsed before wrapping so malformed parameter framing cannot escape this layer.
-     */
     fun accessoryCertificateBody(body: ByteArray): Iap2Frame {
         Iap2ParameterList.parse(body)
         return Iap2Frame(Iap2Endpoints.AUTHENTICATION_CERTIFICATE.id, body)
     }
 
-    /**
-     * The remote BAA service returns a package whose three fields are already the final 0xAA01
-     * parameter sequence. It is intentionally built through the raw endpoint wrapper because this
-     * package uses a schema variant that is not represented by the baseline MFi endpoint.
-     */
     fun baaCertificatePackage(leaf: ByteArray, intermediate: ByteArray): Iap2Frame =
         Iap2Messages.buildRaw(Iap2Endpoints.AUTHENTICATION_CERTIFICATE.id) {
             bytes(0, leaf)
@@ -265,7 +245,6 @@ data class Iap2DeviceTransportIdentifier(
     val usbTransportIdentifier: String?,
 )
 
-/** Typed codecs for power and subscription requests used during bring-up. */
 object Iap2ControlMessages {
     fun powerSourceUpdate(
         availableCurrentMilliAmps: Int,

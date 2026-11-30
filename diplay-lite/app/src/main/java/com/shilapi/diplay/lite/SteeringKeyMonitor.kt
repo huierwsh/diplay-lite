@@ -9,7 +9,6 @@ import android.os.SystemClock
 import android.view.KeyEvent
 import java.util.concurrent.ConcurrentHashMap
 
-/** 一次观察到的按键事件（来源：logcat 系统日志 / 广播 / MediaSession）。 */
 internal data class SteeringObservedKey(
     val keyCode: Int,
     val event: Int,
@@ -21,13 +20,6 @@ internal data class SteeringObservedKey(
     val logContains: List<String> = emptyList(),
 )
 
-/**
- * 方控事件监听（M6k22，移植自上游 fork SteeringKeyLogMonitor）：
- * - broadcast 源：按绑定/发现到的 action 注册 receiver，从 extras 解析键码；
- * - logcat 源：拉系统日志流，按「tag + 包含子串」规则或正则解析按键行；
- * - 学习模式（discovering）：把日志里出现的广播 action 动态订阅，并上报一切观察到的按键。
- * Lite 裁剪：无 androidx（原生 registerReceiver；vc151 targetSdk 34 起 33+ 带 EXPORTED 旗标）。
- */
 internal class SteeringKeyMonitor(
     context: Context,
     private val bindings: List<SteeringBinding>,
@@ -104,8 +96,7 @@ internal class SteeringKeyMonitor(
             }
         }
         try {
-            // vc151（targetSdk 34）：厂商按键广播非 protected（车机系统服务自定义 action），
-            // 必须 EXPORTED 才能收到；33- 无旗标要求走原路径。
+
             if (Build.VERSION.SDK_INT >= 33) {
                 app.registerReceiver(receiver, IntentFilter(action), Context.RECEIVER_EXPORTED)
             } else {
@@ -142,7 +133,7 @@ internal class SteeringKeyMonitor(
         if ((integer(extras.get("repeatCount")) ?: 0) > 0) return@runCatching null
         val event = eventField?.let { eventValue(extras.get(it)) } ?: 2
         if (eventField == null) {
-            // 无事件字段的"脉冲型"广播：150ms 去抖当作单次按下。
+
             val pulse = intent.action.orEmpty() + ":" + code
             val time = SystemClock.elapsedRealtime()
             val previous = lastPulse.put(pulse, time)
@@ -173,7 +164,6 @@ internal class SteeringKeyMonitor(
         private val action = Regex("(?i)\\b(?:keyEvent|key_event|keyAction|key_action|action|event)[\"']?[\\s=:]+[\"']?(?:ACTION_)?(DOWN|UP|SINGLE|LONG|DOUBLE|[0-4])\\b")
         private val repeat = Regex("(?i)\\brepeat(?:Count)?[\"']?[\\s=:]+[\"']?(\\d+)")
 
-        /** 从一行日志解析按键；解析不出返回 null。 */
         fun parseKey(message: String, tag: String, broadcastAction: String = ""): SteeringObservedKey? {
             if (message.length > 4096 || tag.isBlank() ||
                 (repeat.find(message)?.groupValues?.get(1)?.toIntOrNull() ?: 0) > 0

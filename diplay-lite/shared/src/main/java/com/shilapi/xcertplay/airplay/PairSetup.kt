@@ -1,12 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/**
- * CarPlay pair-setup responder (accessory/server side).
- *
- * Uses unauthenticated SRP-6a with the fixed PIN "3939", then exchanges encrypted long-term
- * Ed25519 keys. The controller's key is persisted for later pair-verify. TLV8 over
- * "application/pairing+tlv8".
- */
 class PairSetup(
     private val identity: AirPlayIdentity,
     private val pairings: PairingStore,

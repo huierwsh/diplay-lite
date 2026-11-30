@@ -28,14 +28,6 @@ import java.util.Collections
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 
-/**
- * Attaches to a hotspot that is already running on this device.
- *
- * The hotspot remains owned by the system. This manager only locates its interface and reads the
- * channel/security data that the public Android APIs expose. Some vendors hide the current SoftAP
- * configuration, in which case the caller-supplied credentials remain authoritative and the iAP2
- * channel is reported as zero ("auto").
- */
 class ManualHotspotManager(
     context: Context,
     ssid: String,
@@ -60,7 +52,6 @@ class ManualHotspotManager(
     @Volatile
     private var closed = false
 
-    /** vc256：SoftApCallback 探针（API30+ 反射注册；不可用时 status 记原因，不影响连接）。 */
     private var softApProbe: SoftApCallbackProbe? = null
 
     override fun staClientCount(): Int = softApProbe?.clientCount ?: -1
@@ -109,8 +100,7 @@ class ManualHotspotManager(
             if (localInterface != null) {
                 val connectionFrequency = frequencyFromConnectionInfo()
                 val scanFrequency = frequencyFromScanResult(localInterface)
-                // vc256：SoftApCallback 的 onInfoChanged 给出热点真实频点（K60 实测 5745MHz），
-                // 拿不到才退回其它观测源；所有来源都空时 channel=0，不再猜 6。
+
                 val softApFrequency = softApProbe?.frequencyMHz
                     ?: awaitSoftApFrequency(softApProbe, SOFT_AP_CALLBACK_WAIT_MILLIS)
                 val observation = observeManualHotspotChannel(
@@ -120,18 +110,7 @@ class ManualHotspotManager(
                     scanFrequencyMHz = scanFrequency,
                     apFrequencyMHz = apConfiguration?.frequencyMHz,
                 )
-                // 1.0.15：观测/手填都没有时，优先复用上次会话成功确认过的信道
-                // （ConfirmedChannelMemory）。
-                // vc274：记忆也没有时不再留 0——0x5703/0x4301 必须带信道，iOS 缺省该字段
-                // 直接不建链（2026-11-14 TS7 实测）。改为按热点频段给常用默认信道：
-                // 2.4G→6（1/6/11 中的居中非重叠信道，Android 软 AP 常见默认），
-                // 5G→149（中国区 UNII-3 非 DFS 频段，国产 ROM 自动选信道常落在此）。
-                // 仅在「完全无观测」时使用，日志标 assumed-* 以示非实测值。
-                // vc257：下发给 iPhone 的信道是「描述已有热点」，必须原样使用观测/配置值。
-                // 旧实现先过 snapHotspotChannel()（2.4G 就近吸附到 1/6/11），把实测 ch2 改写成
-                // ch1；K60 实测（vc256 日志 expectedChannel=2 → sendChannel=1，实际频点 2417MHz）
-                // 导致 0x5703 宣告信道与真实 AP 不符，iPhone 全新入网时要退回全信道扫描
-                // （cred→wifi-join 固定 31~37s）。吸附只适用于「配置热点」，不适用于宣告。
+
                 val channel: Int
                 val channelSource: String
                 when {
@@ -189,7 +168,7 @@ class ManualHotspotManager(
                     }
                 }
                 val security = apConfiguration?.security ?: expectedSecurity
-                // vc256：配置值/观测值/实际下发值分开标注，去掉没有依据的数值。
+
                 onDiagnostic("Manual hotspot configReadable=${apConfiguration != null} " +
                     "security=$security " +
                     "configChannel=${channelText(apConfiguration?.channel ?: 0)} " +
@@ -207,8 +186,6 @@ class ManualHotspotManager(
                     throw IOException("Manual hotspot is secured but no passphrase was provided")
                 }
 
-                // 1.0.22（S7 实测）：非 ASCII SSID（如误输入的中文句号）会进 0x5703 凭证，
-                // iPhone 扫描结果与凭证的编码比对易失配导致拒绝自动加入——留下诊断证据。
                 if (expectedSsid.any { it.code > 126 }) {
                     onDiagnostic(
                         "Manual hotspot ssid contains non-ASCII characters " +
@@ -291,8 +268,7 @@ class ManualHotspotManager(
                     "configured band ${wifiBandLabel(if (expectedBand == ManualHotspotBand.GHZ_2_4) 1 else 2)}",
             )
         }
-        // WPA2 vs WPA3 variants are fine: the live security is what the iPhone is told (see start()).
-        // Only an open/secured mismatch means the saved password cannot be right.
+
         if ((configuration.security == Iap2WirelessSecurity.NONE) != (expectedSecurity == Iap2WirelessSecurity.NONE)) {
             throw IOException(
                 "Manual hotspot security ${configuration.security} does not match configured " +
@@ -317,9 +293,7 @@ class ManualHotspotManager(
         } catch (_: SocketException) {
             null
         } ?: return null
-        // API16 适配：ConnectivityManager.getActiveNetwork() 是 API 23+，
-        // getLinkProperties(Network) 是 API 21+，低版本无"当前主网卡"概念，直接跳过
-        // （仅影响 interface 评分里的主网卡排除项，不影响热点识别）。
+
         val primaryInterface =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 connectivityManager?.activeNetwork
@@ -378,7 +352,6 @@ class ManualHotspotManager(
     private fun NetworkInterface.hotspotAddress(): InetAddress? =
         wirelessHostAddress(Collections.list(inetAddresses), interfaceIndexCompat(), preferIpv4)
 
-    /** API16 适配：NetworkInterface.getIndex 是 API 19+；低版本回退 0（仅影响 IPv6 scope id）。 */
     private fun NetworkInterface.interfaceIndexCompat(): Int =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) index else 0
 
@@ -399,17 +372,14 @@ class ManualHotspotManager(
         } catch (_: SecurityException) {
             null
         } ?: return null
-        // 1.0.22（S7/SM-G9650 排查）：AP 模式下 STA 常不主动扫描，缓存列表里可能没有
-        // 本机 AP——主动触发一次扫描并短暂等待后重读（best effort，失败不阻塞）。
+
         if (scanResults.none { it.BSSID.equals(localBssid, ignoreCase = true) }) {
-            // 1.0.27（S7 实测 observed=0/frequency=unknown）：observed=0 时无法区分
-            // 「扫描能力缺失」与「本机 AP 不可见」，落判别证据——Android 6+ 扫描结果
-            // 需要定位权限 + 定位服务开启，缺任一则 scanResults 恒空、观测永远失败。
+
             diagnoseScanObservationMiss(scanResults.size, localBssid)
             try {
                 wifiManager.startScan()
             } catch (_: Throwable) {
-                // 权限/频控失败不致命
+
             }
             sleep(900_000_000L)
             scanResults = try {
@@ -420,9 +390,7 @@ class ManualHotspotManager(
         }
         for (result in scanResults) {
             if (!result.BSSID.equals(localBssid, ignoreCase = true)) continue
-            // 1.0.22：BSSID 命中即为本机 AP，不再要求 SSID 字符串相等——非 ASCII SSID
-            // （如带中文句号）在 ScanResult.SSID 里的转义可能与配置串不一致，曾导致
-            // BSSID 命中仍被 SSID 比对拦下、observed=0 退回猜测信道（S7 实测）。
+
             val frequency = scanResultFrequency(result)
             if (frequency != null && frequency > 0) {
                 onDiagnostic(
@@ -435,11 +403,6 @@ class ManualHotspotManager(
         return null
     }
 
-    /**
-     * 1.0.27（S7 实测 observed=0/frequency=unknownMHz，iPhone 按猜测信道扫描自然不 join）：
-     * 扫描观测失败时落判别证据。Android 6+ 的 scanResults 需要「定位权限已授予 + 定位服务
-     * 开启」，缺任一则列表恒空；权限齐全仍扫不到则记列表规模供下轮比对。
-     */
     private fun diagnoseScanObservationMiss(cachedCount: Int, localBssid: String) {
         val locationPermission = if (Build.VERSION.SDK_INT >= 23) {
             val coarse = appContext.checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) ==
@@ -464,7 +427,6 @@ class ManualHotspotManager(
         )
     }
 
-    /** SSID 与 frequency 在 API 21 才转正，4.x 运行时存在同名字段，反射读取兜底。 */
     private fun scanResultFrequency(result: ScanResult): Int? {
         val frequency = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             result.frequency
@@ -476,7 +438,7 @@ class ManualHotspotManager(
             }
         }
         if (frequency <= 0) return null
-        // 1.0.22：SSID 只做证据记录、不再做相等门槛（BSSID 命中已足以确认是本机 AP）。
+
         return frequency
     }
 
@@ -492,8 +454,7 @@ class ManualHotspotManager(
             val configuration = method.invoke(wifiManager) as? SoftApConfiguration
                 ?: return null
             val ssid = configuration.ssid ?: return null
-            // Lite: compileSdk 34 无 SoftApConfiguration.channels(API 36)，删除 >=36 分支。
-            // 本项目 targetSdk 19，运行时永远走不到 SDK>=30 反射，分支仅为新系统兜底。
+
             val bandAndChannel = run {
                 val band = (
                     SoftApConfiguration::class.java
@@ -529,7 +490,7 @@ class ManualHotspotManager(
             val channel = try {
                 WifiConfiguration::class.java.getField("apChannel").getInt(configuration)
             } catch (_: Exception) {
-                // API16 适配：ReflectiveOperationException 是 API 19+，统一按 Exception 捕获。
+
                 0
             }
             val band = try {
@@ -611,15 +572,8 @@ class ManualHotspotManager(
     private fun remainingNanos(deadlineNanos: Long): Long =
         (deadlineNanos - System.nanoTime()).coerceAtLeast(0L)
 
-    /** 0 表示未知：日志显示 auto。vc274 起 0 不会再进 0x5703/0x4301（默认值在热点层兜底）。 */
     private fun channelText(value: Int): String = if (value > 0) value.toString() else "auto"
 
-    /**
-     * vc274：判定当前热点是否 5GHz，仅用于「信道完全未知时选默认值」。
-     *
-     * 优先级：AP 配置 band（1=2.4G/2=5G）> 任一频点观测（≥4900MHz 视为 5G）>
-     * 用户配置的 expectedBand > 全部未知按 2.4G（兼容性最好；本次出问题的 TS7 实测即 2.4G）。
-     */
     private fun isFiveGhzHotspot(
         apBand: Int?,
         softApFrequencyMHz: Int?,
@@ -642,10 +596,6 @@ class ManualHotspotManager(
         return expected == ManualHotspotBand.GHZ_5
     }
 
-    /**
-     * 等 SoftApCallback 的首个 onInfoChanged（最多 [maxMillis]）。
-     * 只有已注册且尚无频点时才等；API<30 / 注册失败立即返回 null，不增加耗时。
-     */
     private fun awaitSoftApFrequency(probe: SoftApCallbackProbe?, maxMillis: Long): Int? {
         probe ?: return null
         probe.frequencyMHz?.let { return it }
@@ -676,12 +626,12 @@ class ManualHotspotManager(
     private companion object {
         const val TAG = "xcertplay-usb"
         const val NANOS_PER_MILLISECOND = 1_000_000L
-        /** vc256：等待 SoftApCallback 首个频点的上限（热点已在运行、回调可能不重放时）。 */
+
         const val SOFT_AP_CALLBACK_WAIT_MILLIS = 600L
-        /** vc274：信道完全未知时的默认宣告值（0x5703/0x4301 必须带信道）。 */
+
         const val DEFAULT_24G_CHANNEL = 6
         const val DEFAULT_5G_CHANNEL = 149
-        /** vc274：频点判 5GHz 的下界（2.4G 最高约 2484MHz）。 */
+
         const val FIVE_GHZ_MIN_MHZ = 4_900
         val INTERFACE_POLL_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(250)
         val SOFT_AP_CALLBACK_POLL_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(100)
@@ -706,13 +656,6 @@ private fun ManualHotspotSecurity.toIap2Security(): Iap2WirelessSecurity = when 
     ManualHotspotSecurity.WPA3 -> Iap2WirelessSecurity.WPA3_ONLY
 }
 
-/**
- * vc256：读取热点真实频点的 SoftApCallback 探针。
- *
- * `registerSoftApCallback` / `SoftApInfo` 都是 API 30+，minSdk 16 不能静态引用（NewApi 必须 0）；
- * `SoftApCallback` 是框架接口，业务侧无法直接实现，只能经 `Proxy` 动态代理。整条路径反射，
- * 失败只把原因写进诊断行，绝不阻断连接。
- */
 private class SoftApCallbackProbe(
     private val context: Context,
     private val wifiManager: WifiManager,
@@ -722,12 +665,10 @@ private class SoftApCallbackProbe(
     var frequencyMHz: Int? = null
         private set
 
-    /** vc264：SoftApCallback 报告的已关联客户端数；-1 = 尚未收到回调。 */
     @Volatile
     var clientCount: Int = -1
         private set
 
-    /** unsupported（API<30）/ not-registered / registered / failed:<异常类名>。 */
     @Volatile
     var status: String = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         "not-registered"
@@ -750,7 +691,7 @@ private class SoftApCallbackProbe(
             val created = Proxy.newProxyInstance(type.classLoader, arrayOf(type)) { _, method, args ->
                 when (method.name) {
                     "onConnectedClientsChanged" -> {
-                        // 参数顺序在不同 ROM 上不一致：取第一个集合参数作为客户端列表。
+
                         val clients = args?.firstOrNull { it is Collection<*> } as? Collection<*>
                         if (clients != null) {
                             updateClientCount(clients.size, method.name)
@@ -787,8 +728,7 @@ private class SoftApCallbackProbe(
             proxy = created
             status = "registered"
         } catch (error: Throwable) {
-            // 反射调用会把被调方异常包成 InvocationTargetException，诊断必须打印真实 cause
-            // （例如 SecurityException 会点名缺哪个权限），否则都只剩一句 null。
+
             val cause = (error as? java.lang.reflect.InvocationTargetException)?.targetException ?: error
             status = "failed:${cause.javaClass.simpleName}"
             onDiagnostic(
@@ -839,12 +779,6 @@ private class SoftApCallbackProbe(
     }
 }
 
-/**
- * vc202：从 WifiInfo 读关联频率（MHz），供 ManualHotspotManager 信道观测与
- * CarPlayController.maybeKickTwoPointFourStation（staKick 2.4G 判定）共用。
- * API16 适配：WifiInfo.getFrequency() 公开于 API 21；低版本经反射读取
- * （字段在 4.x 运行时实际存在，仅未进入公开 SDK，且 4.x 无隐藏 API 限制）。
- */
 internal fun wifiInfoFrequencyMhz(info: WifiInfo): Int? {
     val frequency = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
         info.frequency

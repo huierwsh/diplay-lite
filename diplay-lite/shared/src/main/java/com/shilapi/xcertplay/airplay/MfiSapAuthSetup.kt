@@ -7,21 +7,10 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
-/**
- * CarPlay /auth-setup MFiSAP responder (accessory side).
- *
- * Proves MFi licensing to the phone. The request is [1-byte version=1][32-byte controller X25519
- * public key]; the response is this accessory's ephemeral public key, its MFi certificate, and its
- * coprocessor signature over the two public keys, AES-128-CTR encrypted under a key derived from
- * the shared secret. It runs over the already-encrypted control channel.
- *
- * [MfiAuthenticator] performs blocking I/O and must be called off the main thread.
- */
 object MfiSapAuthSetup {
     private const val VERSION = 0x01
     private const val PUBLIC_KEY_BYTES = 32
 
-    /** Returns the raw binary response, or null when the request is malformed. */
     fun handle(body: ByteArray, mfi: MfiAuthenticator): ByteArray? {
         if (body.size != 1 + PUBLIC_KEY_BYTES || body[0].toInt() != VERSION) return null
         val peerPublicKey = body.copyOfRange(1, body.size)
@@ -105,7 +94,6 @@ object MfiSapAuthSetup {
         return response
     }
 
-    /** OPACK `{"baIC": intermediate}` used by Showcase and CarPlay Simulator. */
     private fun encodeBaaIntermediate(intermediate: ByteArray): ByteArray {
         val header = when {
             intermediate.size <= 0x20 -> byteArrayOf(

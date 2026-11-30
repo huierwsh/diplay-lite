@@ -2,9 +2,8 @@ package com.shilapi.xcertplay.hud
 
 import java.io.ByteArrayOutputStream
 
-/** Wire shape emitted by BYD HUD's DirectTbtPayload; field order matters to the HUD firmware. */
 internal object BydHudPayload {
-    private const val MIN_DISTANCE_METERS = 11 // the glass garbles 0..10 m readouts
+    private const val MIN_DISTANCE_METERS = 11
     private const val MAX_TEXT_BYTES = 200
 
     fun guidance(
@@ -15,7 +14,7 @@ internal object BydHudPayload {
         eta: String = "",
     ): ByteArray =
         ByteArrayOutputStream(64 + (icon?.size ?: 0)).apply {
-            // HUD experiment A: match the fixed guidance value observed by BYDMate.
+
             field(2, 2)
             field(6, 1)
             bytes(7, ByteArray(0))
@@ -38,7 +37,7 @@ internal object BydHudPayload {
     private fun text(value: String): ByteArray {
         val encoded = value.toByteArray(Charsets.UTF_8)
         if (encoded.size <= MAX_TEXT_BYTES) return encoded
-        // Cut on a character boundary so the HUD never receives a broken UTF-8 sequence.
+
         var end = MAX_TEXT_BYTES
         while (end > 0 && (encoded[end].toInt() and 0xc0) == 0x80) end--
         return encoded.copyOf(end)

@@ -4,40 +4,18 @@ import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 
-/**
- * vc228：本机 SDP 服务端（L2CAP PSM 0x0001）。
- *
- * 实测根因（vc227 K60 日志）：iPhone 一连上就把自己的 SDP 客户端打到我们这侧 —
- * `13:36:22.258 l2cap: peer uses psm=1 supported=false` → 我们回
- * CONNECTION_RESPONSE(result=0x0002 PSM 不支持) → `13:36:23.347 link 0x047
- * disconnected (reason 0x13)`（iPhone 自己 1.1s 内放弃）→ iPhone UI 显示
- * 「连接失败 / 不在范围」。对照 FreeAuto 同源实现：它的 `sdp=` 计数在**配对阶段**
- * 就爬到 3（即它应答了 iPhone 的三次 SDP 查询），随后加密、SDP 客户端查询、
- * RFCOMM、iAP2 全通。我们此前明确不注册 SDP 服务端（只做客户端），所以永远停在
- * 「配对成功但连不上、传不了 iAP2」。
- *
- * 记录口径对齐上游（反编译 UsbBtHost 构造 services 处还原）：
- * handle 0x00010000；ServiceClassIDList = iAP2 Accessory UUID（…caff）；
- * ProtocolDescriptorList = [L2CAP(RFCOMM PSM 3), RFCOMM + channel]；
- * BrowseGroupList = PublicBrowseRoot(0x1002)；ProfileDescriptorList = SPP(0x1101) v1.0；
- * ServiceName(0x0100) = "Wireless iAPv2"。
- *
- * 只实现 iPhone 实际会用到的 4 类 PDU：ServiceSearch / ServiceAttribute /
- * ServiceSearchAttribute 三类请求 + ErrorResponse；记录很小，continuation 一律回 0。
- */
 internal class SdpServer(
     private val rfcommChannel: Int,
     serviceName: String = "Wireless iAPv2",
     private val log: (String) -> Unit = {},
 ) : L2capService {
 
-    /** 本记录属性（attrId → 值）；编码时按 attrId 升序拼进 AttributeList。 */
     private val attributes: List<Pair<Int, DataElement>> = listOf(
         0x0000 to DataElement.UInt(4, HANDLE.toLong()),
         0x0001 to DataElement.Sequence(
             DataElement.Uuid(UsbBtIdentity.IAP2_ACCESSORY_UUID, 16),
         ),
-        // vc229：协议描述符里的 L2CAP(0x0100)/RFCOMM(0x0003) 是 **UUID16**，不是整数。
+
         0x0004 to DataElement.Sequence(
             DataElement.Sequence(
                 DataElement.uuidOfShort(UUID_L2CAP, 2),
@@ -58,7 +36,6 @@ internal class SdpServer(
         0x0100 to DataElement.Text(serviceName.toByteArray(Charsets.UTF_8)),
     )
 
-    /** 记录对外声明的全部 UUID，作为对端 ServiceSearch 的命中判据。 */
     private val serviceUuids: Set<UUID> = attributes
         .filter { it.first != 0x0000 && it.first != 0x0100 }
         .flatMap { DataElement.uuidsOf(it.second) }
@@ -86,14 +63,13 @@ internal class SdpServer(
                     PDU_SERVICE_SEARCH_REQUEST -> onServiceSearch(channel, tid, params)
                     PDU_SERVICE_ATTRIBUTE_REQUEST -> onServiceAttribute(channel, tid, params)
                     PDU_SERVICE_SEARCH_ATTRIBUTE_REQUEST -> onServiceSearchAttribute(channel, tid, params)
-                    // 其余（含 ServiceSearchAttribute 以外的旧 PDU）按语法错误回，避免对端干等
+
                     else -> errorResponse(channel, tid, 0x0003)
                 }
             }
         }
     }
 
-    /** ServiceSearchRequest：ServiceSearchPattern + maxRecordCount + continuation。 */
     private fun onServiceSearch(channel: L2capLayer.Channel, tid: Int, params: ByteArray) {
         val decoded = runCatching { DataElement.decode(params, 0) }.getOrElse {
             errorResponse(channel, tid, 0x0003)
@@ -108,11 +84,10 @@ internal class SdpServer(
         writeBe16(out, total)
         writeBe16(out, current)
         matched.take(current).forEach { writeBe32(out, it) }
-        out.write(0) // continuation state：长度 0（无续查）
+        out.write(0)
         send(channel, tid, PDU_SERVICE_SEARCH_RESPONSE, out.toByteArray())
     }
 
-    /** ServiceAttributeRequest：handle(4) + maxAttributeByteCount(2) + AttributeIDList + continuation。 */
     private fun onServiceAttribute(channel: L2capLayer.Channel, tid: Int, params: ByteArray) {
         if (params.size < 6) {
             errorResponse(channel, tid, 0x0003)
@@ -124,28 +99,24 @@ internal class SdpServer(
             return
         }
         if (handle != HANDLE) {
-            errorResponse(channel, tid, 0x0002) // 无效 record handle
+            errorResponse(channel, tid, 0x0002)
             return
         }
         val list = attributeList(parseRanges(ids.first))
         val out = ByteArrayOutputStream()
         writeBe16(out, list.size)
         out.write(list)
-        out.write(0) // continuation state
+        out.write(0)
         send(channel, tid, PDU_SERVICE_ATTRIBUTE_RESPONSE, out.toByteArray())
     }
 
-    /**
-     * ServiceSearchAttributeRequest：ServiceSearchPattern + maxAttributeByteCount(2)
-     * + AttributeIDList + continuation。
-     */
     private fun onServiceSearchAttribute(channel: L2capLayer.Channel, tid: Int, params: ByteArray) {
         val pattern = runCatching { DataElement.decode(params, 0) }.getOrElse {
             errorResponse(channel, tid, 0x0003)
             return
         }
         val (patternElement, afterPattern) = pattern
-        val idsOffset = afterPattern + 2 // 跳过 maxAttributeByteCount
+        val idsOffset = afterPattern + 2
         if (params.size <= idsOffset) {
             errorResponse(channel, tid, 0x0003)
             return
@@ -155,7 +126,7 @@ internal class SdpServer(
             return
         }
         if (!matches(patternElement)) {
-            // 没有命中记录：AttributeLists 为空（仍回合法响应，iPhone 才会继续下一步）
+
             val empty = ByteArrayOutputStream()
             writeBe16(empty, 0)
             empty.write(0)
@@ -170,13 +141,11 @@ internal class SdpServer(
         send(channel, tid, PDU_SERVICE_SEARCH_ATTRIBUTE_RESPONSE, out.toByteArray())
     }
 
-    /** ServiceSearchPattern 是否命中本记录（任一 UUID 交集）。 */
     private fun matches(pattern: DataElement): Boolean {
         val wanted = DataElement.uuidsOf(pattern)
         return wanted.any { it in serviceUuids }
     }
 
-    /** AttributeIDList → 区间列表（bytes=2 单 ID；bytes=4 为 start/end 区间；空 = 全部）。 */
     private fun parseRanges(element: DataElement): List<IntRange> {
         val items = when (element) {
             is DataElement.Sequence -> element.items
@@ -198,7 +167,6 @@ internal class SdpServer(
         }
     }
 
-    /** 按区间筛属性并编码成 AttributeList（Sequence(UInt16 attrId, 值)…）。 */
     private fun attributeList(ranges: List<IntRange>): ByteArray {
         val items = ArrayList<DataElement>()
         for ((id, value) in attributes) {
@@ -235,13 +203,10 @@ internal class SdpServer(
         private const val PDU_SERVICE_SEARCH_ATTRIBUTE_REQUEST = 6
         private const val PDU_SERVICE_SEARCH_ATTRIBUTE_RESPONSE = 7
 
-        /** 本机唯一记录句柄（SDP 服务端自由分配的 32 位值，0x00010000 是常见起始值）。 */
         private const val HANDLE = 0x00010000
 
-        /** RFCOMM 的 L2CAP PSM（固定 0x0003）。 */
         private const val PSM_RFCOMM = 3
 
-        /** 协议/服务类 UUID16（Bluetooth Base UUID 的短形式）。 */
         private const val UUID_L2CAP = 0x0100L
         private const val UUID_RFCOMM = 0x0003L
         private const val UUID_PUBLIC_BROWSE_ROOT = 0x1002L

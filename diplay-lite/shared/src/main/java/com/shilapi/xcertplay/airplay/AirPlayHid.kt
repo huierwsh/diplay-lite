@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/** One normalized touch contact (0..1 coordinates). */
 data class AirPlayContact(
     val id: Int,
     val x: Double,
@@ -8,7 +7,6 @@ data class AirPlayContact(
     val down: Boolean,
 )
 
-/** Momentary knob/button state for the head-unit rotary controller. */
 data class AirPlayKnobState(
     val select: Boolean = false,
     val home: Boolean = false,
@@ -18,7 +16,6 @@ data class AirPlayKnobState(
     val wheel: Int = 0,
 )
 
-/** CarPlay HID device descriptors and report encoders. */
 object AirPlayHid {
     const val TOUCH_HID_UID = 0x2a2a2a2a
     const val KNOB_HID_UID = 0x2a2a2a2b

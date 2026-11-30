@@ -1,12 +1,5 @@
 package com.shilapi.xcertplay.orchestration
 
-/**
- * vc308：`decide()` 的 source 主键（`工程文档/15-编号表` §7.1，26 项，只增不改）。
- *
- * `wire` 必须与旧版第二实参字面量逐字一致（含连字符、小写）——它是日志 `source=` 的取值，
- * vc307 及以前的日志要对得上。编号不在这里：同一 source 既可换代也可判死，
- * 由 `(source, action)` 在 `codeFor()` 里查 `EventCode`。
- */
 enum class WirelessSource(val wire: String) {
     FirstTcp("first-tcp"),
     MediaStall("media-stall"),
@@ -36,15 +29,8 @@ enum class WirelessSource(val wire: String) {
     WiredRun("wired-run"),
     ;
 
-    /** 编号与 action 决定，见 `CarPlayController.codeFor()`。 */
 }
 
-/**
- * vc308：`(source, action)` → 编号 + 日志人话（`15-编号表` §3.3 / §3.4 / §3.6）。
- *
- * **`human` 逐字照抄 15 号表，一字不许改写**（编号表「日志人话只增不改」契约）。
- * 人话永不含数字——可变数值只出现在 `[verdict]` 的 `|` 左侧字段里。
- */
 enum class EventCode(val id: String, val human: String) {
     W201("W-201", "首 TCP 看门狗到点，本代作废重建"),
     W202("W-202", "会话在但视频静默，重建"),

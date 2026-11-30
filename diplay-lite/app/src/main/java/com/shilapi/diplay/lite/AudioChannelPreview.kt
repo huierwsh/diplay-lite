@@ -17,25 +17,11 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.PI
 import kotlin.math.sin
 
-/**
- * M6k21：音频流编号试听（参考 fork carlito12345 版 AudioChannelPreview 精简）。
- *
- * 与实际播放同路径：stream=0 走 usage 路由（AudioTrack.Builder）；1~20 走传统音频流
- * 编号（旧 AudioTrack 构造，含车机厂商扩展流）。试听到什么，连接后就走什么。
- *
- * M6k24g：试听源从 600ms 880Hz 正弦音换成内置音乐片段（res/raw/audio_preview.mp3），
- * MediaExtractor+MediaCodec 解码出 PCM 后喂给同一套 buildTrack 建轨逻辑——路由路径
- * 完全不变，只换素材；解码失败回落正弦短音。
- *
- * Lite 适配点：无 AudioFocusRequest（API 26+）；无车机厂商工厂依赖。单 worker 线程 +
- * generation 计数——连续点选立即切换、旧音即停。MediaCodec 用 deprecated input/output
- * Buffers 数组 API（API16-20 无 getInputBuffer/getOutputBuffer）。
- */
 object AudioChannelPreview {
 
     private const val FALLBACK_SAMPLE_RATE = 48000
     private const val FALLBACK_DURATION_MS = 600
-    private const val FADE_SAMPLES = FALLBACK_SAMPLE_RATE * 10 / 1000 // 10ms 淡入淡出
+    private const val FADE_SAMPLES = FALLBACK_SAMPLE_RATE * 10 / 1000
     private const val VOLUME = 0.6f
 
     private val worker = Thread { loop() }.apply {
@@ -46,21 +32,15 @@ object AudioChannelPreview {
     private val generation = AtomicInteger(0)
     private val handler = Handler(Looper.getMainLooper())
 
-    @Volatile private var pending: Pair<Int, Boolean>? = null // stream to media?
+    @Volatile private var pending: Pair<Int, Boolean>? = null
     @Volatile private var currentTrack: AudioTrack? = null
 
-    /**
-     * 点选任一流编号即调用：停止上一条试听，播放新的音乐片段。
-     * [media] = true 用媒体用途（MEDIA usage / stream 透传），false 用导航（GUIDANCE usage）。
-     * 失败（ROM 拒绝该流编号/解码不可用）时回落正弦短音或 toast。
-     */
     fun play(activity: android.app.Activity, stream: Int, media: Boolean) {
         currentActivity = activity
         pending = stream to media
         generation.incrementAndGet()
     }
 
-    /** 对话框 dismiss 时调用：停止试听并释放。 */
     fun close() {
         pending = null
         generation.incrementAndGet()
@@ -71,7 +51,7 @@ object AudioChannelPreview {
         while (true) {
             val gen = generation.get()
             if (gen != playedGeneration) {
-                // 新的试听请求（或 close）：先停掉在响的
+
                 playedGeneration = gen
                 stopTrack()
             }
@@ -86,7 +66,6 @@ object AudioChannelPreview {
         }
     }
 
-    /** 解码内置 mp3 → 按所选流建轨播放；任何一步失败回落 880Hz 短音。 */
     private fun playClip(activity: android.app.Activity, stream: Int, media: Boolean, gen: Int) {
         val resId = activity.resources.getIdentifier("audio_preview", "raw", activity.packageName)
         if (resId == 0) {
@@ -167,7 +146,7 @@ object AudioChannelPreview {
                 }
             }
             if (generation.get() == gen) {
-                // 等缓冲里的尾巴播完（write 已阻塞灌入），上限兜底 3s
+
                 var waited = 0L
                 while (generation.get() == gen && waited < 3_000) {
                     val head = newTrack.playbackHeadPosition.toLong()
@@ -188,7 +167,6 @@ object AudioChannelPreview {
         if (generation.get() == gen && currentTrack === track) stopTrack()
     }
 
-    /** 回落素材：600ms 880Hz 正弦短音（M6k21 原行为）。 */
     private fun playTone(activity: android.app.Activity, stream: Int, media: Boolean, gen: Int) {
         val track = try {
             buildTrack(stream, media, FALLBACK_SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO)
@@ -222,23 +200,18 @@ object AudioChannelPreview {
             return
         }
         track.play()
-        // 播完自动释放；中途被点新编号时由 stopTrack() 抢先释放
+
         handler.postDelayed({
             if (generation.get() == gen && currentTrack === track) stopTrack()
         }, (FALLBACK_DURATION_MS + 120).toLong())
     }
 
-    /**
-     * 与 AndroidMediaSink 建轨同路径：0=usage（媒体/导航各用各的 usage）；1~20=传统
-     * stream type 旧构造。采样率/声道随试听素材走（解码出什么用什么）。
-     */
     private fun buildTrack(stream: Int, media: Boolean, sampleRate: Int, channelMask: Int): AudioTrack? {
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuffer = AudioTrack.getMinBufferSize(sampleRate, channelMask, encoding)
         if (minBuffer <= 0) return null
         return if (stream <= 0) {
-            // API16 适配：AudioTrack.Builder/AudioAttributes 是 API 23+；更低版本回退传统
-            // stream 构造（NoSuchMethodError 是 Error，外层 catch Exception 拦不住，必须走分支）。
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 buildUsageTrack(media, sampleRate, channelMask, minBuffer)
             } else {
@@ -250,10 +223,6 @@ object AudioChannelPreview {
         }
     }
 
-    /** API 23+：usage 路由建轨（媒体/导航各用各的 usage），与 AndroidMediaSink 同路径。
-     *  `AudioTrack.Builder` / `AudioFormat.Builder` / `AudioAttributes.Builder` 全是 API 21~23，
-     *  唯一调用点已由 `Build.VERSION.SDK_INT >= M` 分支保护；注解把这个契约写下来，
-     *  免得将来别处误调（lint NewApi 也能因此不再误报）。 */
     @TargetApi(23)
     private fun buildUsageTrack(
         media: Boolean,
@@ -272,7 +241,6 @@ object AudioChannelPreview {
             .build()
     }
 
-    /** API < 23：无 usage 路由，传统 stream 路径（与低版本实际播放一致，STREAM_MUSIC）。 */
     @Suppress("DEPRECATION")
     private fun buildLegacyTrack(
         sampleRate: Int,
@@ -310,6 +278,5 @@ object AudioChannelPreview {
         }
     }
 
-    /** 设置弹窗持有当前 Activity 引用（dismiss 时置空），避免泄漏。 */
     @Volatile var currentActivity: android.app.Activity? = null
 }

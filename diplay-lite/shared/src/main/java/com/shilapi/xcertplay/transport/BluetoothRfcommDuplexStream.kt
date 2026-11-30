@@ -5,12 +5,6 @@ import java.io.IOException
 import java.util.ArrayDeque
 import kotlin.math.min
 
-/**
- * A bounded [BlockingDuplexByteStream] over an already-open RFCOMM socket.
- *
- * Android's RFCOMM input has no per-read timeout, so one daemon reader performs the blocking
- * reads. [close] closes the owned socket, which unblocks that reader.
- */
 class BluetoothRfcommDuplexStream(
     private val socket: BluetoothSocket,
 ) : BlockingDuplexByteStream {
@@ -75,7 +69,6 @@ class BluetoothRfcommDuplexStream(
         }
     }
 
-    /** Closes the owned socket and waits briefly for the reader to leave its blocking read. */
     override fun close() {
         val firstClose = synchronized(lock) {
             if (closed) {
@@ -203,7 +196,6 @@ class BluetoothRfcommDuplexStream(
         return if (Long.MAX_VALUE - now < delta) Long.MAX_VALUE else now + delta
     }
 
-    /** vc243：只保留首个失败，不再 addSuppressed 串链（API19 printStackTrace 遇环会自递归）。 */
     private fun combine(first: IOException?, second: IOException): IOException {
         if (first == null) return second
         return first

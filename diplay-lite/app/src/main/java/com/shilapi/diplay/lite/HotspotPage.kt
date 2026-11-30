@@ -11,47 +11,30 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
-/**
- * 热点配置页（M6k14，渲染图 3/4；M6k25 单 Activity 化为 page="hotspot-car"/"hotspot-relay"）：
- * 一个页面对象双模式。
- *
- * mode=car   → 车机热点配置：读写 LiteConfig.ssid/password + carIpv6/carIpv4 信道
- * mode=relay → 中继热点配置：读写 relaySsid/relayPassword（随身WiFi 凭据）+ relayIpv6/relayIpv4
- * 两套信道各自独立落盘；蓝牙选择为全局一份（两模式共用 LiteConfig.bluetoothAddress）。
- * 中继链路的连接编排依赖 GLM 的中继热点方案，本页只负责配置。
- *
- * M6k25 迁移要点：原 Activity 上下文改为构造传入的 MainActivity；原 onPause 的 saveFromForm
- * 收口到 [cleanup]（页面离开/重建时调用）；返回（原 finish()）与齿轮都回设置页。
- */
 class HotspotPage(private val activity: MainActivity, private val mode: String) {
 
     private lateinit var nameInput: EditText
     private lateinit var passwordInput: EditText
-    // M6k19：双栈信道改为点击弹选择框（自动 + 1..13），选定即生效。
+
     private var ipv6ChannelValue = 0
     private var ipv4ChannelValue = 0
     private lateinit var ipv6ValueText: TextView
     private lateinit var ipv4ValueText: TextView
     private lateinit var btSummary: TextView
 
-    // M6k3：蓝牙点选的当前值。地址落盘 LiteConfig.bt_address（连接时用），名字只用于展示。
     private var bluetoothAddress = ""
     private var bluetoothName = ""
 
-    // pillButton 风格码：0=描边蓝 / 1=实心蓝 / 2=实心灰
     private val STYLE_OUTLINE = 0
     private val STYLE_PRIMARY = 1
     private val STYLE_GRAY = 2
 
-    // 1.0.13：两栈信道列表拆分。IPV4=自动+2.4GHz 0..13；IPV6=自动+5GHz 常用信道。
-    // 推荐信道追加「(推荐)」标记：2.4G=1/6/11（非重叠），5G=36/44/149/157（非DFS主流）。
     private val CHANNEL_OPTIONS_IPV4 = listOf(0) + (1..13).toList()
     private val CHANNEL_OPTIONS_IPV6 =
         listOf(0, 36, 40, 44, 48, 149, 153, 157, 161, 165)
     private val RECOMMENDED_IPV4 = setOf(1, 6, 11)
     private val RECOMMENDED_IPV6 = setOf(36, 44, 149, 157)
 
-    /** 页面离开时调用（原 onPause）：表单落盘。 */
     fun cleanup() {
         saveFromForm()
     }
@@ -60,15 +43,13 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
         applyOrientationMode(activity, LiteConfig.load(activity).orientationMode)
         val root = FrameLayout(activity).apply { setBackgroundColor(Ui.BG) }
         root.addView(buildContent())
-        // vc163：悬浮球已改为 MainActivity 全局常驻，本页不再自建。
+
         loadIntoForm()
         LiteLog.log("ui", "热点配置页打开：$mode")
         return root
     }
 
     private fun dip(value: Int): Int = Ui.dip(activity, value)
-
-    // ---------- 程序化视图构建 ----------
 
     private fun buildContent(): View {
         val column = LinearLayout(activity).apply {
@@ -84,8 +65,7 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
                         saveFromForm()
                         toast("已保存")
                     },
-                    // 1.1.1 UI 修正：车机页配置的就是车机热点 → 跳系统热点设置（原误为 WiFi 跳转）；
-                    // 中继页跳系统 Wi-Fi（随身 WiFi 也在此页连接）。
+
                     if (isCar) {
                         jumpButton("系统热点跳转") { openHotspotSettings() }
                     } else {
@@ -146,7 +126,6 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
         }
     }
 
-    /** 名称/密码两列下划线输入（图3/4）。 */
     private fun buildCredentialRow(): View {
         val nameColumn = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -169,10 +148,6 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
         }
     }
 
-    /**
-     * 双栈首选信道（M6k19 重做）：IPV6 / IPV4 各一行，点击弹「自动 + 可选信道」选择框，选定即落盘生效。
-     * 可选信道 = 2.4GHz 1..13（两栈同列表，0=自动）。
-     */
     private fun buildChannelRows(): View {
         val column = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         val v6Row = LinearLayout(activity).apply {
@@ -216,11 +191,9 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
 
     private fun channelLabel(channel: Int): String = if (channel > 0) channel.toString() else "自动"
 
-    /** 选择框行标签：推荐信道追加「(推荐)」。 */
     private fun channelOptionLabel(channel: Int, recommended: Set<Int>): String =
         channelLabel(channel) + if (channel in recommended) "（推荐）" else ""
 
-    /** 信道选择框：IPV4=自动+1..13，IPV6=自动+5G常用信道；单选定即落盘（saveFromForm 覆盖本页字段）并刷新行值。 */
     private fun pickChannel(title: String, current: Int, options: List<Int>, recommended: Set<Int>, onPicked: (Int) -> Unit) {
         val labels = options.map { channelOptionLabel(it, recommended) }.toTypedArray()
         val checked = options.indexOf(current).coerceAtLeast(0)
@@ -267,7 +240,6 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
             bottomMargin = bottom
         }
 
-    /** 普通胶囊：0=描边蓝 / 1=实心蓝 / 2=实心灰；1 号支持图标角标。 */
     private fun pillButton(text: String, style: Int, startIcon: android.graphics.drawable.Drawable? = null, endIcon: android.graphics.drawable.Drawable? = null, onClick: () -> Unit): android.widget.Button =
         android.widget.Button(activity).apply {
             this.text = text
@@ -313,8 +285,6 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
         return row
     }
 
-    // ---------- 表单读写 ----------
-
     private fun loadIntoForm() {
         val config = LiteConfig.load(activity)
         if (isCar) {
@@ -335,7 +305,6 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
         refreshBluetoothSummary()
     }
 
-    /** copy 合并落盘：只覆写本模式管辖的字段（M6k13 纪律沿用，不踩别的页面的字段）。 */
     private fun saveFromForm() {
         if (!::nameInput.isInitialized) return
         val current = LiteConfig.load(activity)
@@ -359,8 +328,6 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
         LiteConfig.save(activity, config)
     }
 
-    // ---------- 蓝牙选择（M6k3/M6k4 自主页迁移） ----------
-
     private fun refreshBluetoothSummary() {
         btSummary.text = when {
             bluetoothAddress.isBlank() -> "未选择（自动匹配已配对 iPhone）"
@@ -376,12 +343,9 @@ class HotspotPage(private val activity: MainActivity, private val mode: String) 
         LiteConfig.saveBluetoothPick(activity, address, name)
     }
 
-    /** M6k4：已配对设备列表（名字+MAC 对照，同名机靠 MAC 区分）+ 手动输入 + 清除。M6k24 起与主页共用 SystemSettingsJumps。 */
     private fun showBluetoothDeviceDialog() {
         SystemSettingsJumps.showIphonePickerDialog(activity, ::applyBluetoothPick)
     }
-
-    // ---------- 系统设置直达（M6k24 起共用 SystemSettingsJumps，三级降级行为不变） ----------
 
     private fun openHotspotSettings() = SystemSettingsJumps.openHotspotSettings(activity)
 

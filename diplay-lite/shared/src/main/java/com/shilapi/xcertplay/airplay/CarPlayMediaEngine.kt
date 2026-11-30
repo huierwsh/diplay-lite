@@ -10,7 +10,6 @@ import java.net.InetAddress
 import java.math.BigInteger
 import java.util.concurrent.ConcurrentHashMap
 
-/** Rendering seam for the decrypted CarPlay media streams. */
 interface MediaSink {
     fun onVideoCodec(type: Int, codec: VideoCodec) {}
     fun onVideoConfig(type: Int, codecData: ByteArray) {}
@@ -26,16 +25,11 @@ interface MediaSink {
     fun onIapMessage(bytes: ByteArray) {}
 }
 
-/**
- * Concrete [AirPlayMediaHandler] that binds the screen, audio and iAP2 DataStream ports,
- * decrypts their payloads, and hands decoded media to a [MediaSink]. Telephony and speech
- * streams can additionally return a PCM microphone uplink through the sink.
- */
 class CarPlayMediaEngine(
     private val sink: MediaSink,
     private val microphoneEnabled: Boolean = false,
     private val audioCaptureDirectory: File? = null,
-    /** vc331 ③：回声消除总开关（默认开；由设置页「关闭回声消除（实验项）」控制）。 */
+
     private val aecEnabled: Boolean = true,
 ) : AirPlayMediaHandler {
     internal data class StreamKey(
@@ -120,8 +114,7 @@ class CarPlayMediaEngine(
             type,
             audioType,
         )
-        // M6k7：type=102（media）的 SETUP 自带 iPhone 的 controlPort（m6f 日志 5/5 会话实证），
-        // 是主动重传 PT=85 的目的地；type=101 不带 → AudioStream 内重传/重排自动关闭。
+
         val peerControlPort = (stream["controlPort"] as? Number)?.toInt() ?: 0
         val audioLog =
             "airplay audio format type=$type audioType=$audioType codec=${format.codec} " +
@@ -331,9 +324,7 @@ class CarPlayMediaEngine(
         val port = (stream["dataPort"] as? Number)?.toInt() ?: return null
         if (port !in 1..65535) return null
         val host = session.remoteAddress ?: return null
-        // 密钥方向定案（005932 无线日志）：下行 Output 解密 authFailures=0（iPhone 加密它的
-        // 输出用 Output 标签）→ 同一命名约定下 iPhone 解「它的输入」（车机上行）用 Input 标签
-        // —— 1.0.22 换成 Output 是反方向，对方听不到。回到 Input。
+
         val key = dataStreamKey(session, stream, DATASTREAM_INPUT_KEY) ?: return null
         val formatBits = (stream["audioFormat"] as? Number)?.toLong() ?: 0L
         val framesPerPacket = (stream["framesPerPacket"] as? Number)?.toInt() ?: 0
@@ -360,11 +351,11 @@ class CarPlayMediaEngine(
             key = key,
             codec = format.codec,
             bitrate = if (format.codec == AudioCodecKind.OPUS) opusBitrate else null,
-            // 1.0.12 验证改动：绑定会话源地址；仅当地址族与目的地址一致时传入（v4 socket 发不了 v6 包）。
+
             bindAddress = session.localAddress?.takeIf {
                 (it is Inet6Address) == (host is Inet6Address)
             },
-            // vc331 ③：回声消除开关随连接固化（下次连接生效）。
+
             aecEnabled = aecEnabled,
         )
     }
@@ -410,7 +401,6 @@ internal fun unsignedPlistDecimal(value: Any?): String? = when (value) {
     else -> (value as? Number)?.toLong()?.let(::unsignedLongString)
 }
 
-// API16 适配：Long.toUnsignedString 是 API 26+；低版本用 BigInteger 无符号构造换算。
 private fun unsignedLongString(value: Long): String =
     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
         java.lang.Long.toUnsignedString(value)

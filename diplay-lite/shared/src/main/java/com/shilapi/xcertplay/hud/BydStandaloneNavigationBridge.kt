@@ -30,7 +30,7 @@ internal object BydStandaloneNavigationBridge {
     }
 
     fun clear() = synchronized(lock) {
-        route.clear() // A keepalive must never resurrect ended guidance.
+        route.clear()
         output?.clear()
         Unit
     }

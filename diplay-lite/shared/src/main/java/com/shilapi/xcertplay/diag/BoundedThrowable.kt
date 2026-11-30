@@ -1,14 +1,5 @@
 package com.shilapi.xcertplay.diag
 
-/**
- * 限深异常格式化：全程不调用 Throwable.printStackTrace。
- *
- * 背景（T3 Android 4.4 / API19 实测，2026-11-05）：4.4 的 printStackTrace 对
- * cause/suppressed 环没有保护，遇到环会自递归并抛 StackOverflowError
- * （实测栈顶为 Throwable.printStackTrace(Throwable.java:341) 重复 54 帧）。
- * 日志格式化本身变成崩溃源，因此统一改为手工遍历：
- * 固定最大 cause 深度、固定最大栈帧数、遇到重复异常对象立即截断。
- */
 fun Throwable.boundedTrace(maxFrames: Int = 5, maxCauses: Int = 3): String {
     val builder = StringBuilder(256)
     val seen = ArrayList<Throwable>(maxCauses + 1)

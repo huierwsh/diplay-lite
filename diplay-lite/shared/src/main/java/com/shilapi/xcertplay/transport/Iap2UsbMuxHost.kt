@@ -4,13 +4,6 @@ import android.util.Log
 import java.io.Closeable
 import java.util.ArrayDeque
 
-/**
- * USBMUX version-2 host over an already claimed iPhone bulk pipe.
- *
- * This is deliberately limited to USBMUX framing and one minimal outbound TCP connection. It
- * does not parse lockdown messages, iAP2, TLS, NCM, AirPlay, or any media protocol. All calls
- * may block and must run away from Android's main thread.
- */
 class Iap2UsbMuxHost private constructor(
     private val pipe: Iap2UsbSession,
     private val readTimeoutMillis: Long,
@@ -33,7 +26,6 @@ class Iap2UsbMuxHost private constructor(
         val payload: ByteArray,
     )
 
-    /** Opens a TCP byte stream to the iPhone service on [destinationPort]. */
     fun connect(
         destinationPort: Int = LOCKDOWN_PORT,
         timeoutMillis: Long = CONNECT_TIMEOUT_MILLIS,
@@ -113,8 +105,7 @@ class Iap2UsbMuxHost private constructor(
         putU32(version, 4, VERSION_MESSAGE_BYTES)
         putU32(version, 8, USBMUX_VERSION)
         pipe.write(version, HANDSHAKE_TIMEOUT_MILLIS.toInt())
-        // The phone replies with the same proto=0, length=20, version=2 packet. Protocol 1 is not
-        // a distinct "version reply" here; waiting for it discards the valid reply and times out.
+
         val deadline = System.nanoTime() + HANDSHAKE_TIMEOUT_MILLIS * NANOS_PER_MILLISECOND
         var staleFrames = 0
         var reply: MuxFrame
@@ -133,9 +124,7 @@ class Iap2UsbMuxHost private constructor(
             ) {
                 break
             }
-            // Android can leave already-received TCP payloads queued in the bulk endpoint when
-            // an app process is replaced. They belong to the previous host instance and must not
-            // be mistaken for the version reply sent in response to the new handshake.
+
             if (reply.protocol != PROTOCOL_TCP || ++staleFrames > MAX_STALE_HANDSHAKE_FRAMES) {
                 throw IphoneUsbException.Protocol(
                     "Invalid USBMUX version reply: proto=${reply.protocol} " +
@@ -152,7 +141,6 @@ class Iap2UsbMuxHost private constructor(
         }
     }
 
-    /** Reads one complete USBMUX frame, keeping partial data buffered across reads. */
     private fun takeFrame(timeoutMillis: Long): MuxFrame? {
         val deadline = System.nanoTime() + timeoutMillis * NANOS_PER_MILLISECOND
         while (true) {
@@ -164,8 +152,7 @@ class Iap2UsbMuxHost private constructor(
                         throw IphoneUsbException.Protocol("Invalid USBMUX frame length $length")
                     }
                     if (receiveBuffer.size >= length) {
-                        // LIVI only trusts the length field on receive: iPhone replies do not
-                        // carry the 0xFEEDFACE word in the header's fourth field.
+
                         Log.i(
                             "xcertplay-usb",
                             "usbmux rx proto=${readU32(receiveBuffer, 0)} length=$length word8=0x" +
@@ -290,15 +277,13 @@ class Iap2UsbMuxHost private constructor(
         private const val TCP_WINDOW_FIELD = 512
         private const val MAX_FRAME_BYTES = 65_536
         private const val FIRST_SOURCE_PORT = 1
-        // vc143：60s→20s。正常握手 <1s（TS7 实测 0.8s），iPhone 僵尸时 60s 纯属静默
-        // 傻等（用户观感=卡死）；缩短后更快进入 full-reset 自动重试循环。
+
         private const val HANDSHAKE_TIMEOUT_MILLIS = 20_000L
         private const val MAX_STALE_HANDSHAKE_FRAMES = 32
         private const val CONNECT_TIMEOUT_MILLIS = 5_000L
         private const val WRITE_TIMEOUT_MILLIS = 2_000
         private const val CLOSE_JOIN_MARGIN_MILLIS = 100L
 
-        /** Performs the USBMUX v2 handshake and starts the framed reader. */
         fun open(
             pipe: Iap2UsbSession,
             readTimeoutMillis: Long = 1_000,
@@ -337,7 +322,6 @@ class Iap2UsbMuxHost private constructor(
     }
 }
 
-/** A blocking TCP byte stream carried by [Iap2UsbMuxHost]. */
 class Iap2UsbMuxTcpConnection internal constructor(
     private val host: Iap2UsbMuxHost,
     internal val sourcePort: Int,
@@ -352,7 +336,6 @@ class Iap2UsbMuxTcpConnection internal constructor(
     private var closed = false
     private var failure: IphoneUsbException? = null
 
-    /** Sends [data] as an ordered byte stream, split into USBMUX TCP payloads of at most 16 KiB. */
     override fun send(data: ByteArray) {
         synchronized(stateLock) { checkConnectedLocked() }
         var offset = 0
@@ -378,10 +361,6 @@ class Iap2UsbMuxTcpConnection internal constructor(
         }
     }
 
-    /**
-     * Receives up to [maxBytes] from the byte stream. Returns null on timeout and an empty array
-     * after FIN or local close; a peer RST is reported as a transport failure.
-     */
     override fun recv(maxBytes: Int, timeoutMillis: Long): ByteArray? {
         require(maxBytes > 0) { "maxBytes must be positive" }
         require(timeoutMillis > 0) { "timeoutMillis must be positive" }
@@ -432,7 +411,7 @@ class Iap2UsbMuxTcpConnection internal constructor(
                     )
                 }
             } catch (_: IphoneUsbException) {
-                // The host may have already closed its USB pipe; the closed state remains final.
+
             }
         }
         host.removeConnection(this)
@@ -471,7 +450,7 @@ class Iap2UsbMuxTcpConnection internal constructor(
             try {
                 sendControl(TCP_RST or TCP_ACK)
             } catch (_: IphoneUsbException) {
-                // A failed reset cannot make the local connection usable again.
+
             }
         }
         host.removeConnection(this)

@@ -4,14 +4,9 @@ import java.net.Inet6Address
 import java.net.NetworkInterface
 import java.util.Locale
 
-/**
- * Some head units mask hardwareAddress but assign their P2P or hotspot interface a MAC-derived
- * IPv6 link-local address. Reverse the modified EUI-64 encoding (RFC 4291 Appendix A).
- * Opaque/privacy IPv6 identifiers cannot be decoded and must not become a BSSID.
- */
 internal object HotspotInterfaceBssid {
     fun read(interfaceName: String?): String? {
-        // The caller must pass the active local GO/AP interface, never a station or peer.
+
         if (interfaceName.isNullOrBlank()) return null
         return try {
             val network = NetworkInterface.getByName(interfaceName) ?: return null
@@ -25,10 +20,6 @@ internal object HotspotInterfaceBssid {
         }
     }
 
-    /**
-     * Why [read] found nothing, for the log a reporter sends: no interface name, no IPv6
-     * link-local at all, or only opaque (RFC 7217 / privacy) identifiers that carry no MAC.
-     */
     fun describe(interfaceName: String?): String {
         if (interfaceName.isNullOrBlank()) return "the group interface could not be named"
         return try {
@@ -57,7 +48,7 @@ internal object HotspotInterfaceBssid {
     fun decode(address: ByteArray): String? {
         if (address.size != 16) return null
         val bytes = address.map { it.toInt() and 0xff }
-        // Accept only fe80::/64, not a global address or arbitrary link-local subnet bits.
+
         if (bytes[0] != 0xfe || bytes[1] != 0x80 || (2..7).any { bytes[it] != 0 }) return null
         if (bytes[11] != 0xff || bytes[12] != 0xfe) return null
         val mac = listOf(bytes[8] xor 0x02, bytes[9], bytes[10], bytes[13], bytes[14], bytes[15])

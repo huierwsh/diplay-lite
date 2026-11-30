@@ -22,12 +22,6 @@ internal data class AudioChannelSelection(
     val contentType: AudioContentType,
 )
 
-/**
- * Maps CarPlay stream metadata to Android AudioAttributes values.
- *
- * AAOS routes AudioTrack instances by usage, so the automotive mode keeps generic media streams
- * on the media bus instead of reusing mobile's navigation fallback for default/compatibility.
- */
 internal object AudioChannelMapper {
     const val STREAM_TYPE_MAIN_HIGH_AUDIO = 102
 

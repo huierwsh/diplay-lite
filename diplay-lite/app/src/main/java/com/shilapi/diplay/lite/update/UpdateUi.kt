@@ -17,12 +17,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * vc248（FEAT-247-01 §5.3）：检查更新的三态呈现与下载/验签/安装编排。
- *
- * 三态：有新版本（当前/最新/更新内容 + 下载）｜已是最新（一句 + 检查时间）｜检查失败（人话 + 下一步）。
- * 硬约束：只在用户点击时请求；连点只发一次；失败不自动重试；下载确认后才开始。
- */
 internal object UpdateUi {
     private val main = Handler(Looper.getMainLooper())
     private val checking = AtomicBoolean(false)

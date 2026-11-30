@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.hud
 
-/** One instrument-cluster frame in the AMap broadcast vocabulary accepted by com.byd.amapservice. */
 internal data class BydClusterFrame(
     val icon: Int,
     val roundaboutExit: Int,
@@ -25,7 +24,6 @@ internal data class BydClusterFrame(
         private const val ROUNDABOUT_EXIT_CLOCKWISE = 18
         private const val U_TURN_RIGHT = 19
 
-        /** Apple iAP2 RouteGuidanceManeuverType -> AMap NEW_ICON (+ ROUNG_ABOUT_NUM). */
         fun from(maneuver: BydAppleManeuver): BydClusterFrame {
             val leftHandTraffic = maneuver.drivingSide == 1
             val distance = maneuver.distanceMeters.coerceAtLeast(0)
@@ -49,7 +47,7 @@ internal data class BydClusterFrame(
                 7 -> if (leftHandTraffic) ROUNDABOUT_EXIT_CLOCKWISE else ROUNDABOUT_EXIT
                 10, 12, 24, 25, 27 -> DESTINATION
                 3, 5, 8, 9, 11, 51 -> STRAIGHT
-                else -> 0 // Unknown/no maneuver must not become a false straight arrow.
+                else -> 0
             }
             return BydClusterFrame(icon, 0, distance, road, remainingMeters, remainingSeconds)
         }

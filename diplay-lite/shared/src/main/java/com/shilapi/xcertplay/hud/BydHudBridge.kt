@@ -12,7 +12,6 @@ import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** Publishes CarPlay route arrows, distance and street to BYD's native windshield HUD. */
 internal object BydHudBridge {
     private const val TAG = "DiPlay-BYD-HUD"
     private const val SOMEIP_PACKAGE = "com.ts.car.someip.service"
@@ -30,9 +29,7 @@ internal object BydHudBridge {
     private val callbacks = Executors.newSingleThreadExecutor { task ->
         Thread(task, "diplay-hud-callback").apply { isDaemon = true }
     }
-    // 1.1.6(vc76)：bindService=false 风暴退避——8815 通宵实测无 SOME/IP 网关的机型
-    // 每 250ms 刷一条 bindService=false（日志洪水 + 空耗电）。指数退避 1s→30s 封顶，
-    // 绑定成功即复位；另外非 BYD 输出（enabled()=false）根本不发起绑定。
+
     private val BIND_BACKOFF_MILLIS = longArrayOf(1_000L, 2_000L, 5_000L, 10_000L, 30_000L)
     private var bindFails = 0
     private var nextBindAllowedNs = 0L
@@ -48,7 +45,6 @@ internal object BydHudBridge {
     private var lastSendResult: Int? = null
     private var icons: Map<Int, ByteArray>? = null
 
-    // The gateway pings registered callbacks and drops registrations that do not answer like an AIDL stub.
     private val callback = object : Binder() {
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean = when (code) {
             INTERFACE_TRANSACTION -> { reply?.writeString(CALLBACK_TOKEN); true }
@@ -68,8 +64,8 @@ internal object BydHudBridge {
             FIRST_CALL_TRANSACTION + 2 -> {
                 data.enforceInterface(CALLBACK_TOKEN)
                 reply?.writeNoException()
-                reply?.writeInt(0) // No response to an unsupported request.
-                reply?.writeInt(0) // No modified input parcel.
+                reply?.writeInt(0)
+                reply?.writeInt(0)
                 true
             }
             else -> super.onTransact(code, data, reply, flags)
@@ -101,7 +97,6 @@ internal object BydHudBridge {
         }
     }
 
-    /** Clears the HUD immediately; called when DiPlay is about to be killed. */
     fun clearNow() = clear()
 
     fun clear() = synchronized(lock) {
@@ -148,7 +143,6 @@ internal object BydHudBridge {
         guidanceSentLogged = false
     }
 
-    // Arrow-less maneuvers (roundabouts, destination) are only visible through the field-8 icon.
     private fun iconFor(gaode: Int): ByteArray? {
         if (gaode <= 0) return null
         val loaded = icons ?: loadIcons().also { icons = it }
@@ -171,7 +165,7 @@ internal object BydHudBridge {
         val now = System.nanoTime()
         if (now < nextBindAllowedNs) return
         try {
-            // The gateway's onUnbind requires a MIME type; a typeless bind crashes the whole SOME/IP process.
+
             val intent = Intent(SOMEIP_ACTION).apply {
                 setClassName(SOMEIP_PACKAGE, SOMEIP_CLASS)
                 type = appContext.packageName
@@ -209,14 +203,13 @@ internal object BydHudBridge {
             binding = true
             val registered = transactLocked(TX_REGISTER_CALLBACK, returnsValue = false) { it.writeStrongBinder(callback) }
             val startResult = if (registered == 0) transactLocked(TX_START_SERVICE) { it.writeLong(SERVICE_ID) } else -1
-            // Firmware explicitly treats 13 as an already-started service.
+
             started = BydHudProtocol.serviceStarted(startResult)
             Log.i(TAG, "SOME/IP connected, callback=$registered startResult=$startResult started=$started")
             showing = false
             sendCurrentLocked()
         }
 
-        // BIND_AUTO_CREATE reconnects after a gateway restart without a second binding.
         override fun onServiceDisconnected(name: ComponentName) = onGatewayCallback {
             binder = null
             started = false

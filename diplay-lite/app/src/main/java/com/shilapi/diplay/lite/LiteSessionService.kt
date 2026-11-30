@@ -50,26 +50,13 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/**
- * 前台会话服务：无线 CarPlay 期间保活，避免 4.1 后台回收。
- *
- * M2：接线 shared 的 CarPlayController——本地离线 MFi 证书 + MANUAL 车机热点 +
- * 蓝牙 RFCOMM 引导的无线流水线；状态经 CarPlayStatus/LiteState 回流到 MainActivity。
- * M3：媒体面接 CarPlayMediaEngine + AndroidMediaSink（MediaCodec 解码 → SurfaceView）。
- *
- * 注意 4.1 兼容：startForeground(id, Notification) 为 API 5；
- * Notification.Builder(Context) 单参构造为 API 11；build() 是 API 24 才有，须用 getNotification()。
- */
 @Suppress("DEPRECATION")
 class LiteSessionService : Service() {
 
     private var controller: CarPlayController? = null
 
-    // vc250：结构化日志的当前阶段（仅用于失败行归因，不改变既有日志输出）。
     @Volatile private var currentStage: LiteLog.Stage = LiteLog.Stage.UsbEnum
 
-    // 探针（1.1.2-test）：蓝牙 A2DP/HFP 连接状态广播——bt_audio 模式核心观测点。
-    // 判读：CarPlay 会话建立前后若 A2DP 断开，即「无线 handoff 断蓝牙」，蓝牙出声前提不成立。
     private var btProbeReceiver: BroadcastReceiver? = null
 
     private fun registerBtProbe() {
@@ -104,9 +91,7 @@ class LiteSessionService : Service() {
                 addAction(BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
                 addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED)
             }
-            // vc151（targetSdk 34）：动态 receiver 必须带 EXPORTED 旗标；蓝牙状态是
-            // protected broadcast（仅系统可发），NOT_EXPORTED 不影响接收。三参
-            // registerReceiver 是 API 26+ 才有——else 必须走两参重载（API16 崩溃教训）。
+
             if (Build.VERSION.SDK_INT >= 33) {
                 registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
             } else {
@@ -125,28 +110,17 @@ class LiteSessionService : Service() {
         runCatching { unregisterReceiver(receiver) }
     }
 
-    /** M6k16：本次会话通道（car=车机热点 MANUAL_IPV4 / relay=双 client 接随身WiFi RELAY）。 */
     private var requestedChannel = "car"
 
-    /** M3 媒体面：每轮 startController 新建一套（AndroidMediaSink.close() 后不可复用）。 */
     private var mediaSink: AndroidMediaSink? = null
-    /** K60 实测（20261023，vc171）：用户主动断开（服务销毁）置位——onSessionEnded 据此区分
-     *  主动断开与拔线/断链中断，中断场景给可行动文案而非误导性的「会话已结束」。 */
+
     @Volatile private var userStopped = false
     private var mediaEngine: CarPlayMediaEngine? = null
-    /** 1.1.4：ECARX 媒体中心冒充桥（非 ECARX 车机内部静默禁用，零开销）。 */
+
     private var ecarxBridge: EcarxMediaCenterBridge? = null
-    // vc197：root 直采源实例（su 授权与二进制部署只做一次，故在 service 级缓存）。
+
     private var rootMicFallbackSource: Fe6RootMicSource? = null
 
-    /**
-     * vc197：实验性 FE6 语音兜底是否生效 —— **机型必须命中 FE6，且用户在设置页勾选**。
-     *
-     * 非 FE6 机型一律 false：上行发送路径与历史版本逐字节一致（读到就发、不补静音帧、
-     * 不碰 root），避免把为 FE6 做的架构改动带到正常车机上。
-     *
-     * 注意：这是建流时读一次的开关，改动后需**断开重连**才生效。
-     */
     private fun fe6VoiceFallbackActive(): Boolean {
         if (!Fe6Device.isFe6()) return false
         return runCatching { LiteConfig.load(this).rootMicFallback }.getOrDefault(false)
@@ -167,10 +141,10 @@ class LiteSessionService : Service() {
 
     private val sessionListener = object : AirPlaySessionListener {
         override fun onSessionActive(session: AirPlaySession) {
-            userStopped = false // 新会话激活，清除上一轮主动断开标记
+            userStopped = false
             LiteState.phase = LiteState.Phase.ACTIVE
             LiteState.statusText = "CarPlay 会话已激活"
-            // vc308：S-13（AirPlay 层激活，C-3）。
+
             LiteState.statusCode = LiteState.UiStateCode.S13
             LiteState.coarse = LiteState.UiStateCode.S13.coarse
             LiteLog.log("airplay", "会话已激活 peer=${session.host}")
@@ -179,29 +153,24 @@ class LiteSessionService : Service() {
 
         override fun onSessionEnded(session: AirPlaySession) {
             LiteState.phase = LiteState.Phase.IDLE
-            // K60 实测（20261023）：拔线瞬间的「会话已结束」观感像故障，误导用户在重插后
-            // 多点一次按钮；实际重插→attach→授权→重枚举已全自动续连。中断场景给可行动文案。
-            // vc285：无线不再以「点连接」为唯一出路——会话结束后会自动补发 0x4301 邀请并
-            // 主动请 iPhone 回连（最多 10 分钟），ARM 与中继两种模式都适用；USB 文案保持原样。
-            // vc308：文案与编号同源产出，三分支各一个编号（userStopped→S-14 / usb→S-15 / 其它→S-16）。
+
             val endedState = when {
                 userStopped -> "会话已结束" to LiteState.UiStateCode.S14
                 requestedChannel == "usb" ->
                     "连接已断开，重新接入可自动恢复" to LiteState.UiStateCode.S15
                 else ->
-                    // vc288：用户要求收敛为短句——细节（邀请/回连/10 分钟上限）留给日志，
-                    // 界面只表达「已断且正在自愈」，避免长句在 540px 老屏上折行。
+
                     "连接已断开，尝试重连中。" to LiteState.UiStateCode.S16
             }
             LiteState.statusText = endedState.first
             LiteState.statusCode = endedState.second
             LiteState.coarse = endedState.second.coarse
             LiteLog.log("airplay", "会话已结束 userStopped=$userStopped")
-            // vc250：会话结束回到链路起点，避免下一次失败沿用上一会话的阶段。
+
             currentStage = LiteLog.Stage.UsbEnum
-            // vc250-03：会话结束落一行耗时汇总（中途断开也打，result 由是否走到 first-frame 判定）。
+
             LiteLog.endSession()
-            // vc239（LOG-238-02）：清锚点代际的「等链路」状态，避免下次连接误沿用本代。
+
             AnchorLog.onSessionEnded()
         }
 
@@ -219,13 +188,13 @@ class LiteSessionService : Service() {
 
         override fun onDebugLog(message: String) {
             LiteLog.log("airplay", message)
-            // 日志头段锚点：首帧上屏（当前为固定英文文案，可 grep）。
+
             if (message.contains("first frame rendered")) {
                 markStage(LiteLog.Stage.FirstFrame, "first frame rendered")
-                // vc239：带 session/gen，与同代 connect-begin/link-ready 对齐。
+
                 LiteLog.log("anchor", AnchorLog.firstFrame())
             }
-            // vc250：关键帧请求多次仍无上屏 → 结构化失败分类（既有 recovery 流程不变）。
+
             if (message.contains("recovery stalled: keyframe requested")) {
                 LiteLog.failure(
                     LiteLog.Stage.FirstFrame,
@@ -233,8 +202,7 @@ class LiteSessionService : Service() {
                     message,
                 )
             }
-            // vc96（FE-6 断链取证）：wedge/断链事件触发内核级快照（sysfs 设备树 + dmesg 尾部），
-            // 回答「谁先动手」（iPhone 侧复位 vs host 端口楔死）。探针未启用（无 root）时 no-op。
+
             if (message.contains("ncm inbound stalled") || message.contains("wired NCM bridge error")) {
                 Thread { WiredUsbForensics.snapshot(reason = message.take(120)) }.start()
             }
@@ -243,27 +211,14 @@ class LiteSessionService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    /**
-     * M4k 触摸入口：MainActivity 的 SurfaceView 把 MotionEvent 归一化成 [AirPlayContact]
-     * （x/y 为 0..1），由此转发到 shared 的 CarPlayController.sendTouch。
-     * 未连接（controller 为空）时返回 false，调用方据此不消费事件。
-     *
-     * M6k：新增 [sticky]——DOWN/UP 等触点状态变化事件必须逐条送达（sticky=true），
-     * 纯 MOVE（sticky=false）可被后续 MOVE 覆盖，避免快速滑动时排队导致触摸滞后。
-     */
     fun sendTouch(contacts: List<AirPlayContact>, sticky: Boolean): Boolean =
         controller?.sendTouch(contacts, sticky) == true
 
-    /**
-     * vc153：无线会话是否活跃（MainActivity 有线连接互斥判定用）；
-     * controller 未建/已关（含服务销毁中）视为不活跃。
-     */
     fun isWirelessSessionAlive(): Boolean = controller?.isWirelessSessionAlive() == true
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         current = this
-        // vc151（targetSdk 34）：API 34+ 必须三参 startForeground 传类型（与 Manifest
-        // foregroundServiceType 一致），否则 ForegroundServiceTypeNotAllowedException。
+
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(
                 NOTIFICATION_ID,
@@ -276,20 +231,16 @@ class LiteSessionService : Service() {
         LiteState.running = true
         LiteState.phase = LiteState.Phase.CONNECTING
         LiteState.statusText = "正在初始化…"
-        // vc308：S-02（C-1）。
+
         LiteState.statusCode = LiteState.UiStateCode.S02
         LiteState.coarse = LiteState.UiStateCode.S02.coarse
         LiteLog.log("service", "前台会话服务已启动")
-        // 构建标识：实机每次启动都打印，用于区分本轮跑的是哪个包（T17 归档约定）。
+
         LiteLog.log("service", "构建标识 version=${buildVersion()} apk=${apkStamp()}")
-        // M6k16：通道由主页 Intent 带入（car/relay）；START_STICKY 自启 intent 为 null 时沿用上一轮。
+
         intent?.getStringExtra(EXTRA_CHANNEL)?.let { requestedChannel = it }
         registerBtProbe()
-        // vc96（FE-6 断链取证）：root 可用则启动内核 USB 事件探针（dmesg 增量进 LiteLog）；
-        // 无 root 静默关闭。断链/wedge 时 WiredUsbForensics.snapshot 抓设备树快照。
-        // vc326（C8815/API16 ANR）：探针只服务有线链路——无线各通道跳过（设计决定，非事故现场事实）；
-        // forceUsbProbe 仅为门② 强制启动慢探针的测试钩子，不改变 requestedChannel。
-        // vc326（40b §2.2）：慢 su 注入同样只认测试入口，且 release（BuildConfig.DEBUG=false）强制归零。
+
         val forceProbe = intent?.getBooleanExtra(EXTRA_FORCE_USB_PROBE, false) == true
         val slowSuMillis = if (BuildConfig.DEBUG) {
             intent?.getIntExtra(EXTRA_FORCE_SLOW_SU, 0)?.toLong() ?: 0L
@@ -300,34 +251,25 @@ class LiteSessionService : Service() {
             onlyUsb = requestedChannel == "usb" || forceProbe,
             slowSuMillis = slowSuMillis,
         )
-        // vc102 副屏探测：会话启动时再查一次（捕捉倒车屏/仪表投射屏等动态副屏），写日志无 UI。
+
         ClusterDisplayProbe.probe(this)
-        // vc271（T3-B 无线取证）：root 可用时，连接发起 10s 后抓一轮网络现场
-        // （ARP/IGMP/TCP 监听表 + tcpdump 5353/7100），结果写 t3probe 标签。正式包 ENABLED=false 即失效。
+
         T3NetProbe.schedule(this, "session")
-        // vc250-03：服务侧发起连接即开启本次计时会话（各阶段 t/dt 与汇总的起点），重复连接重置。
+
         LiteLog.beginSession()
         startController()
         return START_STICKY
     }
 
     override fun onDestroy() {
-        // K60 实测（20261023）：标记主动断开，onSessionEnded 据此区分文案。
+
         userStopped = true
-        // close() 在后台线程按序拆除：无线栈（AirPlay → 隧道 → 蓝牙）→ MFi → 定位。
-        // 拆栈可能等待 socket 关闭，onDestroy 在主线程，故不 awaitClosed()；
-        // 拆栈线程随进程存续（MainActivity 在前台时进程不会先死）。
-        // M6k25：把关闭中的 controller 挂到静态 closingController，下一轮 startController
-        // （stopService 后新实例启动 / 进程内重建重启后立即重连）先等它关闭 —— 否则残留的
-        // 7000 监听/解码器会让新会话起不来、UI 永远停在"连接中"（10-02 EADDRINUSE 跨实例形态）。
+
         LiteSteeringKeys.detach()
-        // vc96：停 root USB 取证探针（幂等，未启动时 no-op）。
+
         WiredUsbForensics.stop()
         unregisterBtProbe()
-        // vc154：MainActivity 有线切换前挂载的拆栈完成回调在此转挂到 closingController
-        // ——拆栈线程闭锁放行后触发（回调内部自行 post 主线程）。controller 为 null 时
-        // 也消费掉（丢弃），防止残留到下一代 teardown 误触发——此时 MainActivity 的
-        // 8s 兜底会接管。未挂载时 consume 为 null，保持 controller 原值不动。
+
         val teardownCallback = consumeTeardownCallback()
         controller?.let {
             closingController = it
@@ -344,31 +286,26 @@ class LiteSessionService : Service() {
         LiteState.running = false
         LiteState.phase = LiteState.Phase.IDLE
         LiteState.statusText = "未连接"
-        // vc308：S-01（C-0）——同时是 INV-1 的解锁点。
+
         LiteState.statusCode = LiteState.UiStateCode.S01
         LiteState.coarse = LiteState.UiStateCode.S01.coarse
         stopForeground(true)
-        // vc250-03：兜底——连接中直接 stopService（未走到状态机终态）也要出汇总；幂等不会重复。
+
         LiteLog.endSession()
         LiteLog.log("service", "会话服务已停止")
-        // vc255：这一行是下一次启动时 classifyPreviousSession 判 clean 的唯一依据，
-        // 停在 8 条批量缓冲里会让正常退出被误判成 abnormal——写完立刻落盘再销毁。
+
         LiteLog.flushNow()
         current = null
         super.onDestroy()
     }
 
-    // ---------- M2：无线流水线接线 ----------
-
     private fun startController() {
-        // M6k25：先等上一轮拆栈完成 —— 可能是 stopService 后新服务实例的跨实例关闭
-        // （onDestroy 只发起不等待），避免残留 7000 监听让新会话 EADDRINUSE。
+
         closingController?.let { closing ->
             closingController = null
             closing.awaitClosed(2000)
         }
-        // 重复 onStartCommand（START_STICKY 自启恢复 / 用户再点连接）时先按序拆除旧
-        // controller，避免残留的 7000 监听让新会话 EADDRINUSE（10-02 20:01 实测）。
+
         controller?.let { old ->
             controller = null
             LiteSteeringKeys.detach()
@@ -384,10 +321,10 @@ class LiteSessionService : Service() {
         val config = LiteConfig.load(this)
         val usb = requestedChannel == "usb"
         val relay = requestedChannel == "relay"
-        // vc158：Wi-Fi Direct 成为自动连接方式第四项（p2p），不再走 wifiP2pMode 开关。
+
         val p2p = requestedChannel == "p2p"
         if (usb) {
-            // U4 USB 有线：不走 Wi-Fi/蓝牙段，热点凭据校验全部跳过。
+
         } else if (relay && config.relaySsid.isBlank()) {
             fail("当前是中继热点模式，未配置SSID，无法连接", LiteState.UiStateCode.S27)
             return
@@ -398,9 +335,9 @@ class LiteSessionService : Service() {
         val ssid = if (usb) "" else if (relay) config.relaySsid else config.ssid
         val passphrase = if (usb) "" else if (relay) config.relayPassword else config.password
         val security = if (usb) {
-            ManualHotspotSecurity.OPEN // 占位：WIRED 传输不使用热点字段
+            ManualHotspotSecurity.OPEN
         } else if (relay) {
-            // 中继凭据即随身WiFi 的凭据：无密码视为开放网络，有密码按 WPA2 下发 0x5703。
+
             if (passphrase.isEmpty()) ManualHotspotSecurity.OPEN else ManualHotspotSecurity.WPA2
         } else {
             mapSecurity(config.security)
@@ -413,19 +350,12 @@ class LiteSessionService : Service() {
         val identity = loadOrCreateIdentity()
         val deviceId = deviceIdOf(identity)
         val btMac = localBluetoothAddress() ?: deviceId
-        // M6b：/info 的 maxFPS 与分辨率都由 LiteConfig 控制（弱机省算力）。
-        // vc157：fps 四档 25/30/40/60；分辨率 = 车机屏 × 百分比（长宽等比、各自取偶）。
-        // 1.0.29：分辨率设定=手动指定时，基准值改用用户填的宽×高（强制竖屏时交换横纵）。
+
         val full = if (config.resolutionMode == "manual") manualMetrics(config) else screenMetrics()
-        // vc157：帧率四档（25/30/40/60，LiteConfig.videoFps）——load 已过网格校验，
-        // 此处显式 sanitizeFps 兜底（防代码路径旁路直接构造 config）。
+
         val fps = AirPlayDisplaySettings.sanitizeFps(config.videoFps)
         val size = scaleDisplay(full, config.videoScalePercent)
-        // fe6t1（FE-6 黑边/拉伸规避试验）：/info 声明官方支持比例。真实屏 1920x620（96:31）
-        // 在 MFi 官方列表外——iOS 首连接受声明（全屏无黑边但图标拉伸）、重连回退 16:9
-        // （keep-aspect 黑边 409px/侧）。改为声明官方超宽 8:3（高 snap 到 宽*3/8）：
-        // iOS 对官方比例稳定输出且 UI 正常排布，渲染层 keep-aspect 后黑边收窄到
-        // ~133px/侧。仅当声明纵横比比 8:3 更宽时才 snap，正常 16:9/8:3 屏不受影响。
+
         val declared = if (size.second * 8 < size.first * 3) {
             val snapped = size.first * 3 / 8
             LiteLog.log("service", "fe6t1 声明覆盖: ${size.first}x${size.second} -> ${size.first}x${snapped} (官方 8:3)")
@@ -441,81 +371,69 @@ class LiteSessionService : Service() {
                 "avPath=${config.avPathMode} variant=${config.btAudioInfoVariant} " +
                 "channel=$requestedChannel ssid=$ssid security=$security",
         )
-        // M3：MediaCodec 解码到 SurfaceView；SurfaceView 的 Surface 由 LiteVideoBridge 补齐。
-        // 1.1.4：ECARX 媒体中心冒充桥——探测失败（非 ECARX 车机）内部静默禁用，
-        // 只落一条诊断；媒体流首包到达时经 sink 回调显式抢 ONLINE 音源。
+
         val bridge = EcarxMediaCenterBridge(this) { LiteLog.log("media", it) }
         ecarxBridge = bridge
         bridge.activate()
         val sink = AndroidMediaSink(
             videoWidth = declared.first,
             videoHeight = declared.second,
-            // M6e：强制软件解码视频（默认关）。重连即生效（解码器每次建流都会重建）。
+
             preferSoftwareHevcDecoder = config.softwareVideoDecoder,
             onAudioDiagnostic = { LiteLog.log("media", it) },
             onPhoneChannelActive = ::onPhoneChannelActive,
-            // M6d：导航播报时压低音乐。取值函数——改设置后下一次播报即生效，无需重连。
+
             navigationDuckPercent = { LiteConfig.load(this).navDuckPercent },
-            // M6k19：音乐缓存（设置页 10-4000ms 可调）。
-            // M6k21：媒体/导航各自的音频流编号覆盖（0=自动路由，1~20=传统音频流编号）。
+
             mediaBufferMillis = config.mediaBufferMillis,
-            // vc156（上游 0.2.21 预缓冲移植）：媒体预缓冲开关（默认开，重新连接后生效）。
+
             audioPrebufferEnabled = config.audioPrebuffer,
-            // vc236（VID-234-01 / A2）：视频渲染 VSYNC 节拍 —— vc238 起默认开启且不再提供
-            // 用户开关（它修的是绿线这类可见缺陷），此处恒 true。
+
             videoVsyncPacing = true,
-            // vc237（VID-234-01 / A1）：视频待渲帧不合并（vc238 默认开，可在体验优化区关闭）。
+
             videoNoCoalesce = config.videoNoCoalesce,
             mediaStreamOverride = config.mediaAudioStream,
             navStreamOverride = config.navAudioStream,
-            // 1.0.16（P0-1）：通话走扬声器时 telephony 下行按 MEDIA（STREAM_MUSIC）路由。
+
             callsRoutedToMedia = { LiteConfig.load(this).speakerForCalls },
-            // 1.1.2（EU5 双向无声）：Siri/助手语音（ASSISTANT/NAVIGATION usage）在老 HAL 上
-            // 不出声，勾选后改走媒体通道（媒体已实测出声）。
+
             voiceRoutedToMedia = { LiteConfig.load(this).voiceRoutedToMedia },
-            // 1.0.11（FE-6 拉伸）：解码器实际尺寸 → UI 层等比适配 SurfaceView。
+
             onVideoOutputSizeChanged = { w, h ->
                 LiteLog.log("media", "video output size coded=${w}x${h}")
                 LiteVideoBridge.notifyVideoSize(w, h)
             },
-            // 1.1.4（EU5 电话无收音）：麦克风上行全败时的音频系统现场快照，用于
-            // 判断通话态（MODE_IN_COMMUNICATION / SCO / A2DP）下输入被占的情况。
+
             microphoneSystemSnapshot = {
                 val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                 "mode=${am.mode} scoOn=${am.isBluetoothScoOn} a2dpOn=${am.isBluetoothA2dpOn} " +
                     "wiredHeadset=${am.isWiredHeadsetOn} speakerphoneOn=${am.isSpeakerphoneOn}"
             },
-            // vc253（出画后掉帧取证）：Wi-Fi 侧只读快照——首帧后 60s 内并入 video stats 行，
-            // 用于区分「编码侧降档」与「射频侧丢包」，不参与任何连接判断。
+
             networkDiagnostics = { wifiLinkSnapshot() },
-            // 1.1.5/e5t1(vc85)：麦克风静音位检查/自动恢复——EU5 QG DSP 仲裁链可能在
-            // Android 层留 mute 位（setMicMute 全栈无错可报），上行启动前检测并解除。
+
             microphoneMuteRestore = {
                 val am = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
                 if (am.isMicrophoneMute) {
                     @Suppress("DEPRECATION") am.setMicrophoneMute(false)
-                    // 复检确认（个别 HAL 解除异步，读回仍 mute 也要留证）。
+
                     val after = am.isMicrophoneMute
                     "was-muted→unmute issued, readback=${if (after) "still-muted" else "clean"}"
                 } else {
                     "clean"
                 }
             },
-            // vc197：实验性 FE6 语音兜底。**仅 FE6 机型 + 用户勾选**才生效，其余机型两者皆空。
-            // 一次性落诊断，外测日志里能直接确认机型判对没判对、开关是否真的打开。
+
             rootMicSource = activeRootMicSource(),
             keepAliveUplink = fe6VoiceFallbackActive(),
-            // vc238：麦克风收音增益（0=关闭，1~10 dB）。单键轻量读取、采集回调内逐帧现读，
-            // 设置页调整后下一次发声即生效，无需重连。
+
             microphoneGainDb = { LiteConfig.micGainDbOf(this) },
-            // 1.1.4：CarPlay 媒体流首包 → ECARX 桥显式抢源。
+
             onMediaPlaybackStarted = { bridge.onCarPlayMediaStarted() },
-            // 1.1.6(vc76)：媒体断供看门狗（vc290 起只看视频，vc291 阈值 60s）→ 编排层整代回收。
-            // sink 先于 controller 构造，经 service 字段间接引用（调用时已就绪）。
+
             onMediaStall = { this@LiteSessionService.controller?.notifyWirelessMediaStall() },
         )
-        // 麦克风上行：RECORD_AUDIO 在 targetSdk19 下安装即授予，原生分支同样按“可用”声明。
-        // vc331 ③：回声消除总开关随连接固化（勾选「关闭回声消除」→ aecEnabled=false）。
+
         val engine = CarPlayMediaEngine(
             sink = sink,
             microphoneEnabled = true,
@@ -523,7 +441,7 @@ class LiteSessionService : Service() {
         )
         mediaSink = sink
         mediaEngine = engine
-        // 1.0.11（FE-6 拉伸）：主屏幕流结束时让 UI 把 SurfaceView 恢复铺满（letterbox 复位）。
+
         sink.setScreenStreamActiveChangedListener { type, active ->
             if (type == 110 && !active) LiteVideoBridge.notifyVideoSize(0, 0)
         }
@@ -541,22 +459,14 @@ class LiteSessionService : Service() {
                         firmwareVersion = "0.1.0",
                         hardwareVersion = "1.0",
                         carPlayUsbInterfaceNumber = 3,
-                        // vc331 ①：两处必须同置位——CRC.locationReportingEnabled 决定是否
-                        // 启动上报，本字段决定 /identify 是否向 iPhone 声明「支持位置消息」；
-                        // 只开一处时 iPhone 不会发 0xFFFA 订阅，功能仍不通。
+
                         locationInformationEnabled = config.locationReportingEnabled,
                     ),
                     label = "DiPlay Lite",
                     hostName = "diplay-" + deviceId.replace(":", "").lowercase(),
-                    // U4 USB 有线：channel=usb 走 WIRED（USBMUX/lockdown + NCM），热点/蓝牙字段不参与校验。
+
                     transport = if (usb) CarPlayTransport.WIRED else CarPlayTransport.WIRELESS,
-                    // MANUAL_IPV4：MANUAL 在 API19+ 上会优先选 IPv6 链路本地地址（fe80::），
-                    // iPhone 无法用它接入 Wi-Fi 侧（nova3e 实测：AirPlay 监听绑 fe80::…:7000、
-                    // 会话永远建不起来）。C8815 之所以"碰巧"正常，是因为 API16 的
-                    // NetworkInterface.getIndex 取不到（回退 0），IPv6 分支被跳过而落到 IPv4。
-                    // RELAY：双 client 接随身WiFi，manualHotspotSsid/Passphrase 字段复用为中继凭据。
-                    // vc158：p2p = 自动连接方式选了 Wi-Fi Direct，直接建 P2P GO，
-                    // 不再依赖车机热点开关；SSID/密码传 null（P2P 凭据系统随机，必填校验不适用）。
+
                     wirelessHotspotMode = when {
                         usb -> WirelessHotspotMode.MANUAL_IPV4
                         relay -> WirelessHotspotMode.RELAY
@@ -572,38 +482,31 @@ class LiteSessionService : Service() {
                         else -> config.password
                     },
                     manualHotspotSecurity = security,
-                    // 1.0.22（S7 实测）：UI「IPV4首选信道」从未接线——此处构造
-                    // CarPlayRuntimeConfig 时一直漏传 manualHotspotChannel（恒默认 0），
-                    // ManualHotspotManager 观测失败后永远兜底下发信道 6，iPhone 按凭证
-                    // 扫不到实际在别的信道的热点（S7×7 代 First TCP timeout 根因，
-                    // 设置页「即时生效」提示名不副实）。车机热点模式接上手填信道
-                    // （0=自动）；relay 复用凭据字段不吃信道、usb 无热点，均保持 0。
+
                     manualHotspotChannel = if (usb || relay) 0 else config.carIpv4Channel,
                     wirelessBluetoothDeviceAddress = config.bluetoothAddress.takeIf { it.isNotBlank() },
-                    // vc285：自动匹配歧义时的 MAC 兜底（用户点选 > 上次成功 MAC > 自动匹配）。
+
                     wirelessBluetoothLastGoodAddress = LiteConfig.bluetoothLastGoodAddress(this)
                         .takeIf { it.isNotBlank() },
-                    // 1.1.6(vc76)：TS7 无 root 裁决实验——本包关闭有线 cdc_ncm 解绑守护。
+
                     wiredNcmGuardEnabled = BuildConfig.WIRED_NCM_GUARD_ENABLED,
-                    // 2026-11-07：有线实验 —— 内核 cdc_ncm 数据面（设置页勾选，默认关）。
-                    // 只改 WIRED 分支行为：不建 TUN/VPN、不抢 NCM 接口；失败即结束会话不回落。
+
                     wiredKernelNcmExperiment = config.wiredKernelNcmExperiment,
-                    // vc332：用户态 lwIP NCM 数据面（与内核实验互斥，默认关；下次连接生效）。
+
                     userspaceNetworkEnabled = config.wiredUserspaceNcmExperiment,
-                    // vc167（外置 USB 蓝牙 dongle 第 2 步）：开关透传到控制器建链处。
+
                     usbBtDongle = config.usbBtDongle,
-                    // vc184：外置蓝牙自定义名称透传（写进 dongle HCI 本地名称）。
+
                     usbBtDongleName = config.usbBtDongleName,
-                    // vc236（VID-234-01 / A2）：视频渲染 VSYNC 节拍（vc238 起恒开，无用户开关）。
+
                     videoVsyncPacing = true,
-                    // vc237（VID-234-01 / A1）：视频待渲帧不合并（vc238 默认开）。
+
                     videoNoCoalesce = config.videoNoCoalesce,
-                    // vc331 ①：位置上报开关（勾选后下次连接生效）。provider 只在开启时构造，
-                    // 未勾选时保持 null（controller 的 require 校验据此安全通过）。
+
                     locationReportingEnabled = config.locationReportingEnabled,
                 ),
                 airPlayConfig = AirPlayConfig(
-                    // 1.0.17：显示名称可自定义（自定义返回图标页），默认 DiPlay；流向 /info name + Bonjour 服务名。
+
                     deviceName = config.carIconName.ifBlank { "DiPlay Lite" },
                     deviceId = deviceId,
                     btMac = btMac,
@@ -613,8 +516,7 @@ class LiteSessionService : Service() {
                         heightPixels = declared.second,
                         fps = fps,
                     ),
-                    // vc331 ②：状态栏位置三选项映射。靠左=默认（不写 viewAreaStatusBarEdge、
-                    // rightHandDrive=false，与 vc330 逐字一致）；靠右=2+右舵；底部=1。
+
                     rightHandDrive = config.statusBarEdge == "right",
                     dockEdge = when (config.statusBarEdge) {
                         "right" -> 2
@@ -623,47 +525,35 @@ class LiteSessionService : Service() {
                     },
                     manufacturer = "DiPlay",
                     model = "DiPlay",
-                    // M6k24g：CarPlay 主页图标下的应用名（/info 的 oemIconLabel）。默认值是
-                    // "xcertplay"，此前只覆写了 manufacturer/model 导致"图标换了名字没换"。
-                    // 1.0.18：oemLabel 与 deviceName 同源吃 carIconName——1.0.17 只改了
-                    // deviceName，但 CarPlay 桌面图标标签走的是 oemLabel，实测仍显示 DiPlay。
+
                     oemLabel = config.carIconName.ifBlank { "DiPlay Lite" },
-                    // /info 必须声明 audioInputFormats，否则 iPhone 不建立 CarPlay 音频流
-                    // （原先走默认 microphone=false，会话里连基础 type=100 都没有）。
+
                     microphone = true,
-                    // ⚠️ M4i（2026-10-03）：本字段当前**不再影响 audioFormats**——iPhone 要求带无线
-                    // 输入的流"上下行 OPUS 位一致"（K60 都带→建流；T26 都不带→零流；M4h out 带/in 不带
-                    // →仍零流），故 M4i 让上下行都声明 OPUS。此字段保留备用（将来若要"仅对播放分级"）。
-                    // 详见 AirPlayInfoPlist.audioFormats / 超低版本实机测试记录.md T23/T26/T27。
+
                     opusEncoderAvailable = false,
-                    // M6k21 方案二 → 20261012 定案改版：avPathMode=bt_audio 不再削减 /info 音频
-                    // 声明（disableAudioOutput 恒 false）——iOS 16+ 实测定案：no_audio 声明被
-                    // iPhone 拒建流、keep_formats 卡 handoff 隧道死锁，协议层无「自动切蓝牙」通道。
-                    // bt_audio 选项现为引导模式：底层恒走全 CarPlay 推流，音频切蓝牙由用户在
-                    // iPhone 控制中心手动完成（SettingsPage 弹窗教学）。
+
                     disableAudioOutput = false,
-                    // 1.1.3（bt_audio 试验）：/info 声明变体随 disableAudioOutput 一并失效（恒 no_audio 不生效）。
+
                     btAudioInfoVariant = config.btAudioInfoVariant,
-                    // M6k22：自定义返回桌面图标 → /info 的 oemIcons 下发（未设置/不合规走内置默认）。
+
                     icons = listOfNotNull(CarIconStore.loadIcon(this@LiteSessionService)),
                 ),
                 identity = identity,
                 pairings = createPairingStore(),
                 listener = sessionListener,
                 media = engine,
-                // vc331 ①：位置上报 provider。仅勾选时才构造（未勾选保持 null，零行为变化）；
-                // start/stop 由现有 control client 的订阅流程驱动，不新增调度点。
+
                 locationProvider = if (config.locationReportingEnabled) {
                     AndroidCarPlayLocationProvider(this)
                 } else {
                     null
                 },
                 reportStatus = ::onStatus,
-                // U4 USB 有线：Lockdown 配对记录持久化（重启后免重新信任；无线模式不消费）。
+
                 loadPairRecord = { loadLockdownPairRecord() },
                 savePairRecord = { saveLockdownPairRecord(it) },
                 clearPairRecord = { clearLockdownPairRecord() },
-                // vc285：记住本次选定的 iPhone MAC，供下次多台歧义时兜底。
+
                 rememberWirelessBluetoothAddress = { LiteConfig.saveBluetoothLastGoodAddress(this, it) },
             )
         } catch (error: IllegalArgumentException) {
@@ -675,30 +565,26 @@ class LiteSessionService : Service() {
         }
         controller = newController
         newController.start()
-        // M6k22 方控：会话建立即挂接（MediaSession + 监听器随控制器生命周期启停）。
+
         LiteSteeringKeys.attach(this, newController)
     }
 
-    /** CarPlayStatus -> LiteState 映射；controller 已投递到主线程回调。 */
     private fun onStatus(status: CarPlayStatus) {
         LiteLog.log("carplay", "状态：$status")
-        // vc250：先落阶段标记，失败行据此归因；正常状态不额外改变 UI/日志可读行为。
+
         if (status !is CarPlayStatus.Failed) {
             val next = stageOfStatus(status)
             if (next == LiteLog.Stage.Permission || next == LiteLog.Stage.Credential) {
-                // vc250：permission 由 USB 侧（CarPlayController）直接打点；credential 由
-                // 0x5703 下发桥打点（vc250-10 边界重指）。这里只推进 currentStage 供失败
-                // 归因，不再重复落日志（否则 summary 会沿用旧的「起监听」时刻）。
+
                 currentStage = next
             } else if (next != null) {
                 markStage(next, "status=$status")
             }
         }
-        // vc176：重枚举标志随状态机自动维护——仅 WaitingForReenumeration 期间为真，
-        // 其余任何状态（含 Failed/ControlEnded/新授权请求）一律清除。
+
         LiteState.reenumerating = status is CarPlayStatus.WaitingForReenumeration
         when (status) {
-            // vc308：编号在分支处传（不在 connecting/fail 里按文案反查——那是 G-6 的翻版）。
+
             is CarPlayStatus.DiscoveringMfi -> connecting("正在加载 MFi 证书", LiteState.UiStateCode.S03)
             is CarPlayStatus.MfiReady -> connecting("MFi 证书就绪", LiteState.UiStateCode.S04)
             is CarPlayStatus.StartingHotspot -> connecting("正在加入车机热点…", LiteState.UiStateCode.S05)
@@ -713,7 +599,7 @@ class LiteSessionService : Service() {
                 LiteState.statusCode = LiteState.UiStateCode.S11
                 LiteState.coarse = LiteState.UiStateCode.S11.coarse
             }
-            // —— U4 USB 有线状态序列 ——
+
             is CarPlayStatus.DiscoveringIphone -> connecting("正在查找 USB 连接的 iPhone…", LiteState.UiStateCode.S17)
             is CarPlayStatus.WaitingForIphone -> connecting("请用数据线连接 iPhone 到车机 USB 口", LiteState.UiStateCode.S18)
             is CarPlayStatus.RequestingIphonePermission -> connecting("请在弹窗中允许 USB 访问 iPhone", LiteState.UiStateCode.S19)
@@ -728,20 +614,24 @@ class LiteSessionService : Service() {
                 LiteState.statusText = "控制通道已结束"
                 LiteState.statusCode = LiteState.UiStateCode.S12
                 LiteState.coarse = LiteState.UiStateCode.S12.coarse
-                // vc250-03：有线控制通道结束即本次连接终态。
+
                 LiteLog.endSession()
             }
-            // vc308：只按 reason 分流（S-26 等待热点 / S-28 其它恢复提示），禁止按文案判。
-            is CarPlayStatus.RecoveryHint -> connecting(
-                status.message,
-                if (status.reason == CarPlayStatus.RecoveryReason.HotspotOff) {
-                    LiteState.UiStateCode.S26
-                } else {
-                    LiteState.UiStateCode.S28
-                },
-            )
+
+            is CarPlayStatus.RecoveryHint -> {
+                val hotspotOff = status.reason == CarPlayStatus.RecoveryReason.HotspotOff
+                connecting(
+                    status.message,
+                    if (hotspotOff) LiteState.UiStateCode.S26 else LiteState.UiStateCode.S28,
+                )
+
+                if (hotspotOff) {
+                    HotspotRecovery.snapshot(this, "hotspot-wait")
+                    HotspotRecovery.requestAsync(this, "hotspot-wait")
+                }
+            }
             is CarPlayStatus.Failed -> {
-                // vc250：优先用源头标注；上游仍是 Unknown 时才按文案兜底猜测。
+
                 val failureClass = if (status.failureClass != CarPlayFailureClass.Unknown) {
                     toLiteFailureClass(status.failureClass)
                 } else {
@@ -754,14 +644,12 @@ class LiteSessionService : Service() {
         }
     }
 
-    /** vc250：阶段只记一次转场；重复状态不刷屏。 */
     private fun markStage(next: LiteLog.Stage, detail: String) {
         if (next == currentStage) return
         currentStage = next
         LiteLog.stage(next, detail)
     }
 
-    /** vc250：CarPlayStatus → 本机 Host 链路阶段；null 表示纯 UI/恢复提示，不推进阶段。 */
     private fun stageOfStatus(status: CarPlayStatus): LiteLog.Stage? = when (status) {
         is CarPlayStatus.DiscoveringIphone,
         is CarPlayStatus.WaitingForIphone -> LiteLog.Stage.UsbEnum
@@ -772,9 +660,7 @@ class LiteSessionService : Service() {
         is CarPlayStatus.Pairing,
         is CarPlayStatus.ConnectingControl,
         is CarPlayStatus.ConnectingBluetooth -> LiteLog.Stage.Iap2Handshake
-        // vc250-10：AttachingNetwork 只静默推进 currentStage（credential 边界已改为
-        // 0x5703 成功下发）；RunningWireless 不再代表 AirPlay 建立，airplay-establish
-        // 由 onSessionActive 打点。
+
         is CarPlayStatus.AttachingNetwork -> LiteLog.Stage.Credential
         is CarPlayStatus.RunningWireless -> null
         is CarPlayStatus.RunningControl,
@@ -782,7 +668,6 @@ class LiteSessionService : Service() {
         else -> null
     }
 
-    /** vc250：源头分类 → 本层枚举；值一一对应，不做二次猜测。 */
     private fun toLiteFailureClass(failureClass: CarPlayFailureClass): LiteLog.FailureClass =
         when (failureClass) {
             CarPlayFailureClass.BtNoResponse -> LiteLog.FailureClass.BtNoResponse
@@ -794,10 +679,6 @@ class LiteSessionService : Service() {
             CarPlayFailureClass.Unknown -> LiteLog.FailureClass.Unknown
         }
 
-    /**
-     * vc250：兜底猜测——只在 `CarPlayStatus.Failed.failureClass == Unknown`（上游没标注）时使用。
-     * 主分类职责已下沉到各链路源头，这里保持旧关键词，避免历史路径无分类。
-     */
     private fun classifyFailure(message: String): LiteLog.FailureClass {
         val m = message.lowercase()
         return when {
@@ -820,18 +701,15 @@ class LiteSessionService : Service() {
 
     private fun connecting(text: String, code: LiteState.UiStateCode) {
         LiteState.phase = LiteState.Phase.CONNECTING
-        // vc314：新一次尝试清掉上次的失败分型（失败卡的动作依赖它）。
+
         LiteState.failureClass = LiteLog.FailureClass.Unknown
-        // vc308：编号与粗状态并列写入（编号由 when(status) 分支传入，禁止按文案反查）。
+
         LiteState.statusCode = code
         LiteState.coarse = code.coarse
-        // vc286：无线自动重试期间把重试进度带进文案——K60 实测掉线重建时界面只剩
-        // 「蓝牙 iAP2 握手中 / 无线链路建立中」，看起来像卡住；补上次数让用户知道是自动在跑。
-        // USB 链路不受影响（本就没这条重试链）。
+
         LiteState.statusText = if (requestedChannel == "usb") text else text + wirelessRetrySuffix()
     }
 
-    /** vc286：`（自动重试 n/5）`／额度用尽后的低频续试提示；正常态返回空串。 */
     private fun wirelessRetrySuffix(): String {
         val attempt = controller?.wirelessAutoRetryAttempt() ?: 0
         return when {
@@ -841,37 +719,26 @@ class LiteSessionService : Service() {
         }
     }
 
-    /** M6k18：band 标签中文化（relay=中继网络）。 */
     private fun bandLabelCn(band: String): String = when (band) {
         "relay" -> "中继网络"
         else -> band
     }
 
-    /**
-     * M6k18：底层英文报错转中文给 UI（原始英文仍完整进日志，便于回传排查）。
-     * 匹配按子串，改底层文案时同步维护《超低版本-报错对照表.md》。
-     */
     private fun localizeFailure(message: String): String {
         val m = message.lowercase()
         return when {
             "relay_unreachable" in m -> {
                 val gateway = Regex("gateway (\\S+)").find(message)?.groupValues?.get(1) ?: "网关"
-                // vc174：ICMP 不通现在会先用 TCP 复测（禁 ping 的热点不再走到这里），
-                // 能到这里说明网关 ping/TCP 全无应答，AP 隔离或 iPhone 不在同一网的嫌疑最大。
+
                 "中继网络不通：网关 $gateway 对 ping 与 TCP 均无应答（已排除「只是禁ping」）。通常是路由器开了AP隔离（设备间禁止互访），或iPhone没连同一个随身WiFi；请关闭AP隔离或换一个热点后重试"
             }
-            // vc174（C8815 00:26 k602026 实证）：卡在这一步有两种常见原因——密码/加密方式
-            // 被拒（老车机不支持 WPA3/SAE，或密码真错）与热点 DHCP 慢。原文案只提密码，
-            // 用户核对无误后仍然无解；补上加密方式与 DHCP 两条可排查项。
+
             "could not join relay network" in m ->
                 "加入中继网络超时：请核对随身WiFi名称/密码；若确认无误，多半是热点开了WPA3（老车机不支持，请改WPA2/AES）或DHCP较慢，可再试一次"
             "relay ssid is not configured" in m -> "当前是中继热点模式，未配置SSID，无法连接"
-            // vc181（K60 API34 实测）：`addNetwork()` 返回 -1 在 Android 11+ 上是**系统限制**
-            // 而非密码错误——第三方 App 自 API30 起被禁止自动配置/连接 Wi-Fi。此时正确引导是
-            // 「去系统 Wi-Fi 设置先连上该热点，再回 App 点连接」（App 会由 isJoinedWithIp 短路复用，
-            // 不再碰配置 API）。老车机（API≤29）仍可走 legacy API，-1 多半才是密码/加密问题。
+
             "adding relay network" in m -> {
-                // 从原始英文串里抠出 SSID（形如 '7205'），避免依赖上层字段作用域。
+
                 val relaySsid = Regex("relay network '([^']+)'").find(message)?.groupValues?.get(1)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val hint = if (relaySsid != null) "「$relaySsid」" else "该热点"
@@ -883,9 +750,7 @@ class LiteSessionService : Service() {
             "enabling relay network" in m -> "启用中继网络失败，请重试"
             "wi-fi is off" in m -> "车机Wi-Fi未开启：中继模式需先打开Wi-Fi"
             "car hotspot is off" in m -> "车机热点未开启：请到车机设置打开热点后重试"
-            // vc186：蓝牙 RFCOMM 失败分级（FE6 20261025 实证——原生栈半残会先 15s 超时、
-            // 后转为毫秒立败，而用户原本只看到一句裸英文 "bt socket connect failed"）。
-            // 判据来自 CarPlayController 新建链前体检与 fastFail/timeout 计数。
+
             "bluetooth adapter half-dead" in m ->
                 "本机蓝牙未真正初始化（系统蓝牙栈异常，蓝牙地址为空/全零）：请检查车机系统蓝牙设置，或重启车机后重试"
             "bluetooth adapter not on" in m ->
@@ -894,8 +759,7 @@ class LiteSessionService : Service() {
                 val fast = Regex("fastFail=(\\d+)").find(message)?.groupValues?.get(1)?.toIntOrNull() ?: 0
                 val slow = Regex("timeout=(\\d+)").find(message)?.groupValues?.get(1)?.toIntOrNull() ?: 0
                 when {
-                    // vc300：连续 `Service discovery failed` 实测重新配对后 7.9s 出画，
-                    // 故所有分支的可行动项统一为「关开 iPhone 蓝牙 / 重新配对」。
+
                     fast > 0 && slow > 0 ->
                         "蓝牙连接先超时后快速失败：请关闭再打开 iPhone 蓝牙（或重新配对该 iPhone）后重试"
                     fast > 0 ->
@@ -906,10 +770,7 @@ class LiteSessionService : Service() {
                         "蓝牙连接失败：请关闭再打开 iPhone 蓝牙（或重新配对该 iPhone）后重试"
                 }
             }
-            // vc170：Wi-Fi Direct 在部分机型上是**硬件/ROM 层面不支持**（C8815 实测：
-            // createGroup 1ms 即回 code=1 / P2P_UNSUPPORTED，非超时非信号）。
-            // 原串来自 WifiP2pGroupManager 的 P2P_UNSUPPORTED 分支（英文），
-            // 这里给出中文并指明可改用的通道，避免用户反复白试。
+
             "wi-fi p2p is unsupported" in m ->
                 "该机型不支持 Wi-Fi Direct（P2P）：请在「自动连接方式」改用「车机热点」或「中继热点」"
             "p2p_unsupported" in m ->
@@ -925,38 +786,34 @@ class LiteSessionService : Service() {
             "multiple connected iphones" in m -> "发现多台已连接的iPhone：请只保留一台连接"
             "multiple bonded iphones" in m -> "多台已配对iPhone均未连接：请先连上其中一台"
             "handoff timed out" in m -> "连接建立超时（画面握手未完成），请重试"
-            // M6k20（对齐 carlito fork「可行动报错」f82d0e2）：新增 first-TCP 看门狗文案。
-            // 1.0.0-demo：中继模式拆分文案——iPhone 已收到凭证却零 TCP，首要嫌疑是
-            // 路由器 AP 隔离/访客隔离（家庭路由常见默认项），与热点模式自查项不同。
+
             "first tcp timeout (relay)" in m ->
                 "iPhone已收到Wi-Fi凭证但未连入。中继模式请检查：① 路由器是否开启「无线隔离/访客隔离」（最常见原因，需关闭）；② iPhone与本机连的是同一个WiFi（名字完全一致）；③ 在iPhone的WiFi设置中忽略本网络后重连，再点重试"
             "first tcp timeout" in m ->
                 "iPhone迟迟未连入车机网络：请确认iPhone已加入热点/随身WiFi且蓝牙已开启；系统会自动重试（旧记录约40秒后过期）"
             "control channel closed before tunnel" in m -> "iPhone提前断开控制通道，请重试或关开iPhone蓝牙"
-            // —— U4 USB 有线错误文案 ——
+
             "usb host is unavailable" in m -> "此设备不支持 USB 主机模式，无法使用有线连接"
             "iphone usb permission was denied" in m -> "iPhone USB 权限被拒绝，请重新连接并允许"
             "iphone usb permission was not granted" in m -> "未授予 iPhone USB 权限，请点重连后再允许"
             "did not expose a complete carplay usb configuration" in m ->
                 "iPhone 未暴露 CarPlay USB 配置：请拔插数据线（换原装线）后重试"
-            // 1.0.2：错误拆分——按失败环节给可行动指引。
+
             "no carplay usb configuration" in m ->
                 "iPhone 未切换到 CarPlay USB 模式：请解锁 iPhone、点「信任」，拔插数据线重试"
             "could not switch iphone usb configuration" in m ->
                 "无法切换 iPhone USB 配置：请拔插数据线或重启 iPhone 后重试"
             "could not claim usbmux" in m ->
                 "USB 控制通道被占用：请拔插数据线后重试，若反复出现请重启车机"
-            // 1.0.29（at8317 排查）：4.2.2 白牌 ROM 内核 cdc_ncm 驱动在枚举时抢占 iPhone NCM
-            // 网卡接口，用户态 force claim 无法收回（usbmux 接口正常、仅 NCM 失败可确证），
-            // 该类车机有线结构性不可用——给明确改道指引，原文完整保留在日志。
+
             "could not claim the ncm" in m ->
                 "车机系统占用了iPhone的网络接口，有线模式在此车机不可用：请改用无线中继连接"
-            // 1.0.20（3e EMUI）：图库抢 USB——弹出「USB 连接方式/相册」时选仅充电，回本应用授权。
+
             "permission has not been granted" in m || "permission was not granted" in m ->
                 "iPhone USB 授权未生效：请弹出「USB 连接方式/相册」选择时勿选传输照片，回本应用点允许后重试"
             "could not open the iphone" in m ->
                 "无法打开 iPhone USB 连接：若弹出图库或 USB 连接方式选择请关闭，勿选传输照片，拔插数据线重试"
-            // 1.0.1：重枚举看门狗超时——原实现此场景永久卡死无提示。
+
             "did not re-enumerate" in m ->
                 "iPhone 未重新枚举：请拔插数据线（或换线/换USB口）、点亮iPhone屏幕点「信任」后重试"
             "does not expose an ncm function" in m ->
@@ -974,13 +831,10 @@ class LiteSessionService : Service() {
         LiteState.coarse = code.coarse
         LiteState.statusText = text
         LiteLog.log("service", "失败：$text")
-        // vc250-03：失败也是会话终态；failureClass 已由先行的 LiteLog.failure 记入本会话。
+
         LiteLog.endSession()
     }
 
-    // ---------- 部署辅助 ----------
-
-    /** 首次启动把 assets 内的离线 MFi 证书释放到 filesDir/offline-mfi（controller 的固定加载路径）。 */
     private fun ensureMfiDirectory(): File {
         val directory = File(filesDir, LocalMfiAuthenticationClient.DIRECTORY)
         if (!directory.exists()) directory.mkdirs()
@@ -995,7 +849,6 @@ class LiteSessionService : Service() {
         return directory
     }
 
-    /** Ed25519 长期身份持久化（Base64/SharedPreferences）；首次生成后不再变化。 */
     private fun loadOrCreateIdentity(): AirPlayIdentity {
         val prefs = getSharedPreferences(IDENTITY_PREFS, MODE_PRIVATE)
         val privateKey = prefs.getString(KEY_PRIVATE_KEY, null)
@@ -1018,17 +871,12 @@ class LiteSessionService : Service() {
         return identity
     }
 
-    /**
-     * 与原版 DiPlayBootstrap.deviceId 一致：SHA-256(公钥) 前 6 字节，首字节置本地管理位，
-     * 输出 XX:XX:XX:XX:XX:XX。稳定派生自持久身份，重装前不变。
-     */
     private fun deviceIdOf(identity: AirPlayIdentity): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(identity.publicKey).copyOf(6)
         bytes[0] = ((bytes[0].toInt() and 0xfc) or 0x02).toByte()
         return bytes.joinToString(":") { "%02X".format(it.toInt() and 0xff) }
     }
 
-    /** 4.1 上 BluetoothAdapter.getAddress() 可用（返回值非全零时才可信）。 */
     private fun localBluetoothAddress(): String? = try {
         BluetoothAdapter.getDefaultAdapter()?.address
             ?.takeIf { it.isNotBlank() && !it.startsWith("02:00:00:00:00:00") }
@@ -1036,7 +884,6 @@ class LiteSessionService : Service() {
         null
     }
 
-    /** 配对记录持久化：iPhone 侧长期公钥以 Base64 存 SharedPreferences，重启进程后恢复。 */
     private fun createPairingStore(): PairingStore {
         val prefs = getSharedPreferences(PAIRING_PREFS, MODE_PRIVATE)
         val store = PairingStore { identifier, publicKey ->
@@ -1049,15 +896,12 @@ class LiteSessionService : Service() {
             try {
                 store.save(identifier, Base64.decode(encoded, Base64.NO_WRAP))
             } catch (_: IllegalArgumentException) {
-                // 单条损坏不阻断启动
+
             }
         }
         return store
     }
 
-    // ---------- U4 USB 有线：Lockdown 配对记录持久化（9 字段，PEM 全部 Base64） ----------
-
-    /** 恢复上次与 iPhone 的 Lockdown 配对记录；任一字段缺失/损坏即返回 null（触发重新配对）。 */
     private fun loadLockdownPairRecord(): LockdownPairRecord? {
         val prefs = getSharedPreferences(WIRED_PAIRING_PREFS, MODE_PRIVATE)
         val hostId = prefs.getString("host_id", null) ?: return null
@@ -1121,22 +965,12 @@ class LiteSessionService : Service() {
         else -> ManualHotspotSecurity.WPA2
     }
 
-    /**
-     * M6c：CarPlay 通话流（telephony）出现/消失时的路由切换。
-     *
-     * 1.0.16（P0-1）起两条路：
-     * - 「通话声音走扬声器」勾选：telephony 下行 track 在 AudioRenderer 内直接按
-     *   USAGE_MEDIA（STREAM_MUSIC）路由——华为 3e 实测 IN_COMMUNICATION DSP 路径
-     *   无真实蜂窝通话时静默（rx=714 playing=true 但用户听无声），MEDIA 路径不受影响。
-     *   此分支不再摆弄 speakerphone/mode（track 本身已落扬声器，动了反而可能扰路由）。
-     * - 未勾选（走听筒语义）：流结束恢复默认 speakerphone off + MODE_NORMAL。
-     */
     private fun onPhoneChannelActive(active: Boolean) {
         val audio = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return
         val speakerRouted = LiteConfig.load(this).speakerForCalls
         try {
             if (speakerRouted) {
-                // 1.0.16（P0-1）：track 已按 USAGE_MEDIA 落扬声器，无需 MODE_IN_COMMUNICATION。
+
                 LiteLog.log(
                     "media",
                     "通话声音路由 active=$active mediaRoute=true " +
@@ -1161,14 +995,6 @@ class LiteSessionService : Service() {
         }
     }
 
-    /**
-     * vc253（出画后掉帧取证）：STA 侧只读可观测项（RSSI / link speed / 频点 / 本机 IP）。
-     *
-     * vc256：这里读的是 `WifiManager.getConnectionInfo()`，即车机作为 STA 连外部路由
-     * （如「7205」2.4G）的链路，与 CarPlay 热点无关；video stats 里以 `sta=` 前缀落盘，
-     * 只用于区分「编码侧降档」与「射频侧丢包」，不要当作 CarPlay 链路质量。
-     * 只调读接口，不发起扫描、不改连接判断；取不到的值写 "?"，异常只落类名。
-     */
     private fun wifiLinkSnapshot(): String {
         val wifi = getSystemService(Context.WIFI_SERVICE) as? WifiManager
             ?: return "wm=unavailable"
@@ -1178,9 +1004,7 @@ class LiteSessionService : Service() {
             val linkSpeed = info.linkSpeed
             val frequency =
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) info.frequency else 0
-            // vc275（误导项标注）：热点模式下没有 STA 上行，getConnectionInfo() 返回
-            // ip=0.0.0.0 / rssi=-127 / freq=0，日志里看起来像链路故障。显式标注为「AP 模式
-            // 无 STA 统计」，避免被当成丢包/信号问题排查。
+
             val ip = ipv4Text(info.ipAddress)
             val apNote =
                 if (info.ipAddress == 0) " note=ap-mode(no-sta-uplink;values-unavailable)" else ""
@@ -1193,11 +1017,6 @@ class LiteSessionService : Service() {
         }
     }
 
-    /**
-     * vc270：修正 IP 字节序。`WifiInfo.getIpAddress()` 返回的是**小端** int
-     * （第一个八位在最低字节），此前按大端取，日志里打成 `ip=120.88.168.192`
-     * （真实值 192.168.88.120），四个段正好倒过来。现在按小端还原。
-     */
     private fun ipv4Text(value: Int): String =
         "${value and 0xff}.${(value shr 8) and 0xff}." +
             "${(value shr 16) and 0xff}.${(value shr 24) and 0xff}"
@@ -1209,11 +1028,7 @@ class LiteSessionService : Service() {
         val width = display.width
         val height = display.height
         if (width <= 0 || height <= 0) return DEFAULT_SCREEN
-        // M6k24：向 iPhone 声明的画面方向完全跟随「横竖屏切换」设置（强制横屏/强制竖屏
-        // 二选一，自动旋转已取消）：竖屏设置 → 声明竖屏（短边为宽）；横屏设置 → 声明横屏
-        // （长边为宽）。用户改方向后重新连接即按新方向要画面。START_STICKY 无 UI 场景同样按设置走。
-        // （M4m 的"无 UI 归一横屏"与 M6k23 的 isForeground 分支一并废弃——8815 实测
-        // Display/传感器漂移，配置是唯一可靠的方向来源。）
+
         val portrait = LiteConfig.load(this).orientationMode == "portrait"
         return if (portrait) {
             if (width > height) height to width else width to height
@@ -1222,35 +1037,22 @@ class LiteSessionService : Service() {
         }
     }
 
-    /**
-     * 1.0.29：手动分辨率模式下的基准值 —— 用户填的横×纵按「横竖屏切换」排布
-     * （强制竖屏 = 短边为宽；强制横屏 = 长边为宽），与 screenMetrics 的方向语义一致。
-     */
     private fun manualMetrics(config: LiteConfig): Pair<Int, Int> {
         val longSide = maxOf(config.manualWidth, config.manualHeight)
         val shortSide = minOf(config.manualWidth, config.manualHeight)
         return if (config.orientationMode == "portrait") shortSide to longSide else longSide to shortSide
     }
 
-    /**
-     * M6b：把 /info 声明的显示分辨率按百分比缩小（M6k 起 10~100，100 = 原样返回）。
-     * 长宽同比例缩小、各自取偶（H.264 要求偶数）；渲染仍铺满物理屏，故不会出现黑边。
-     */
     private fun scaleDisplay(full: Pair<Int, Int>, percent: Int): Pair<Int, Int> {
         val value = percent.coerceIn(LiteConfig.MIN_SCALE_PERCENT, LiteConfig.MAX_SCALE_PERCENT)
         if (value >= LiteConfig.MAX_SCALE_PERCENT) {
-            // 1.0.29：150% 是「不缩放」哨兵——手动分辨率原样上报，长度只取偶（H.264 要求），
-            // 不做 16 对齐：用户手动填奇怪尺寸时按原值强制，由用户自行承担。
+
             return scaleEven(full.first, 100) to scaleEven(full.second, 100)
         }
-        // vc280：按百分比缩小时，高度向上对齐 16。
-        // 依据：H.264 高度按 16 行宏块对齐，解码器会把 480x270 pad 成 slice=272；
-        // 老厂商 OMX（C8815 实测）在 slice≠height 时色度平面定位错位，
-        // 表现为「轮廓对、颜色错」的块状花屏，且放大倍数越大越明显（50% 档 2 倍放大）。
+
         return scaleEven(full.first, value) to align16(scaleEven(full.second, value))
     }
 
-    /** 向上对齐到 16 的倍数（H.264 宏块高度）。 */
     private fun align16(pixels: Int): Int = ((pixels + 15) / 16) * 16
 
     private fun scaleEven(pixels: Int, percent: Int): Int {
@@ -1259,14 +1061,12 @@ class LiteSessionService : Service() {
         return if (value % 2 == 0) value else value - 1
     }
 
-    /** build.gradle.kts 的 versionName（每轮出包带阶段后缀），用于日志区分构建。 */
     private fun buildVersion(): String = try {
         packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
     } catch (_: Exception) {
         "unknown"
     }
 
-    /** 已安装 APK 的时间戳，配合 versionName 交叉确认跑的是哪个产物。 */
     private fun apkStamp(): String {
         val path = applicationInfo?.sourceDir ?: return "unknown"
         val file = File(path)
@@ -1276,8 +1076,7 @@ class LiteSessionService : Service() {
     }
 
     private fun buildNotification(): Notification {
-        // vc151（targetSdk 34）：API 26+ 前台服务通知必须挂渠道，否则通知被系统吞 +
-        // startForeground 告警。低版本渠道 API 不存在，走原路径。
+
         if (Build.VERSION.SDK_INT >= 26) {
             val manager = getSystemService(NotificationManager::class.java)
             if (manager?.getNotificationChannel(CHANNEL_ID) == null) {
@@ -1286,14 +1085,14 @@ class LiteSessionService : Service() {
                 )
             }
             return Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_media_play) // 零图片资源策略：借用系统图标
+                .setSmallIcon(android.R.drawable.ic_media_play)
                 .setContentTitle("DiPlay Lite")
                 .setContentText("CarPlay 会话保持中")
                 .setOngoing(true)
                 .build()
         }
         return Notification.Builder(this)
-            .setSmallIcon(android.R.drawable.ic_media_play) // 零图片资源策略：借用系统图标
+            .setSmallIcon(android.R.drawable.ic_media_play)
             .setContentTitle("DiPlay Lite")
             .setContentText("无线 CarPlay 会话保持中")
             .setOngoing(true)
@@ -1302,34 +1101,18 @@ class LiteSessionService : Service() {
 
     companion object {
         private const val NOTIFICATION_ID = 1
-        /** vc151：API 26+ 前台服务通知渠道。 */
+
         private const val CHANNEL_ID = "session"
 
-        /**
-         * 进程内当前服务实例：MainActivity（触摸/视频）需要拿到同进程的 Session 转触点。
-         * 无绑定、无 AIDL —— 与 LiteVideoBridge 相同的进程内单例约定。
-         */
         @Volatile
         var current: LiteSessionService? = null
 
-        /**
-         * M6k25：关闭中的旧 controller。onDestroy 只发起 close() 不等待（主线程不能阻塞），
-         * 下一轮 startController 先 awaitClosed 它 —— 覆盖 stopService 后新服务实例启动、
-         * 进程内重建重启后立即重连等跨实例场景，避免残留端口/解码器让新会话卡死在连接中。
-         */
         @Volatile
         private var closingController: CarPlayController? = null
 
-        /**
-         * vc154：有线切换等待拆栈完成的一次性回调（teardown 完成回调驱动，替代固定 2.5s）。
-         * MainActivity stopService 前经 armTeardownCallback 挂载；onDestroy 把它转挂到
-         * closingController，teardown 线程拆栈结束时触发。消费后即清空；无人消费时由
-         * 调用方的超时兜底触发（MainActivity 侧 8s）。
-         */
         @Volatile
         private var pendingTeardownCallback: Runnable? = null
 
-        /** 挂载拆栈完成回调（幂等覆盖：仅保留最后一次）。 */
         fun armTeardownCallback(callback: Runnable) {
             pendingTeardownCallback = callback
         }
@@ -1347,11 +1130,11 @@ class LiteSessionService : Service() {
         private const val KEY_PUBLIC_KEY = "public_key"
         private const val KEY_PAIRING_ID = "pairing_id"
         const val EXTRA_CHANNEL = "channel"
-        /** vc326：门② 测试钩子——强制启动 USB 取证探针（默认 false，不改变连接通道）。 */
+
         const val EXTRA_FORCE_USB_PROBE = "forceUsbProbe"
-        /** vc326：门② 测试钩子——DEBUG 构建下把 `su("id")` 人为延迟 N 毫秒，稳定复现慢 su。 */
+
         const val EXTRA_FORCE_SLOW_SU = "forceSlowSu"
         private val MFI_FILES = listOf("identity.pk8", "certificate.p7b")
-        private val DEFAULT_SCREEN = 800 to 480 // C8815 屏幕兜底
+        private val DEFAULT_SCREEN = 800 to 480
     }
 }

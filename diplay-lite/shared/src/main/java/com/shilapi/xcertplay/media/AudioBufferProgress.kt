@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.media
 
-/** Tracks the unsigned AudioTrack head across wrap without flushing already queued sound. */
 internal class AudioBufferProgress(private val frameBytes: Int) {
     private var writtenBytes = 0L
     private var playedFrames = 0L

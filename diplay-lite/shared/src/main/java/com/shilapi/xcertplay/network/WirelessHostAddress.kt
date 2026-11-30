@@ -4,10 +4,6 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 
-/**
- * Use the same scoped, link-local path for manual APs as for Wi-Fi Direct.
- * With [preferIpv4] (manual IPv4 sessions) a usable IPv4 address wins over the IPv6 path.
- */
 internal fun wirelessHostAddress(
     addresses: List<InetAddress>,
     interfaceIndex: Int,

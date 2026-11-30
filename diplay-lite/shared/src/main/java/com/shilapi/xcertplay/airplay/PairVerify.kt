@@ -1,11 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/**
- * CarPlay pair-verify responder (accessory/server side).
- *
- * Uses ephemeral X25519 plus Ed25519 signatures against the controller's stored long-term key,
- * then derives the ChaCha20-Poly1305 control-channel keys.
- */
 class PairVerify(
     private val identity: AirPlayIdentity,
     private val pairings: PairingStore,

@@ -15,12 +15,6 @@ import java.net.URL
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * vc248：单次 APK 下载（用户确认后才开始；无断点续传——Gitee Release asset 不支持 Range）。
- *
- * 约定：先写 `.part`，大小与 SHA-256 校验通过后才改名为最终 APK；校验不过绝不改名。
- * 取消/失败/中断都删 `.part`；下次启动由 [cleanupStale] 清理残留。
- */
 internal object UpdateDownloader {
     private val main = Handler(Looper.getMainLooper())
     private val cancelled = AtomicBoolean(false)
@@ -40,11 +34,6 @@ internal object UpdateDownloader {
         runCatching { active?.disconnect() }
     }
 
-    /**
-     * 后台线程下载。
-     * [onProgress]：(百分比 -1=未知, 已下载字节, 总字节)；[onResult]：(最终文件 或 null, 错误文案 或 null)。
-     * 取消时 onResult(null, "已取消")。
-     */
     fun download(
         context: Context,
         release: ReleaseInfo,
@@ -81,7 +70,7 @@ internal object UpdateDownloader {
                 val total = conn.contentLength.toLong()
                 if (total > UpdateConfig.MAX_APK_BYTES) throw IOException("安装包过大")
                 if (total > 0) {
-                    // API16：用已废弃的 int 版 StatFs（availableBlocksLong 是 API18）。
+
                     @Suppress("DEPRECATION")
                     val stat = StatFs(UpdateConfig.updateDir(appContext).absolutePath)
                     @Suppress("DEPRECATION")
@@ -161,7 +150,6 @@ internal object UpdateDownloader {
         }.apply { name = "update-download"; isDaemon = true }.start()
     }
 
-    /** vc248：安装器拉起前再算一次 SHA-256，缩小“校验后文件被本地替换”的窗口。 */
     fun sha256Of(file: File): String {
         val digest = MessageDigest.getInstance("SHA-256")
         FileInputStream(file).use { input ->

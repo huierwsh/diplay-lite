@@ -1,8 +1,4 @@
-// 1.1.3（bt_audio 协同）：移植上游 carlito12345/DiPlay 的 peer-scoped A2DP handoff。
-// 本项目 bt_audio 模式只用于「监听」iPhone 的 A2DP 连接/播放态（suppressed 恒 false，
-// 永不断开 A2DP），为诊断与后续「避免重复音乐」提供数据；A2DP 查询不可用时保留 CarPlay 兜底。
-// 4.1 适配：minSdk 16 —— BluetoothManager 为 API 18、getSystemService(Class) 为 API 23，
-// 低版本回落 BluetoothAdapter.getDefaultAdapter()；隐藏 API 全部反射 + runCatching。
+
 package com.shilapi.xcertplay.vehicle
 
 import android.annotation.SuppressLint
@@ -53,7 +49,7 @@ internal class BluetoothAudioHandoff(
             if (!device.address.equals(peer, true)) return
             if (intent.action == ACTION_PLAYING) {
                 val state = intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)
-                // Accept only this session's connected phone and a known platform playback state.
+
                 val connected = runCatching { proxy?.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED }.getOrDefault(false)
                 if (connected && state in setOf(STATE_PLAYING, STATE_NOT_PLAYING)) publishPlaying(state == STATE_PLAYING)
             } else when (intent.getIntExtra(BluetoothProfile.EXTRA_STATE, -1)) {
@@ -101,7 +97,6 @@ internal class BluetoothAudioHandoff(
         }
     }
 
-    // carlito | AOSP A2DP_SINK exposes isA2dpPlaying; hidden/unsupported queries keep CarPlay fallback.
     @Synchronized private fun refreshPlaying() {
         if (closed || onPlaying == null) return
         val profile = proxy ?: run { publishPlaying(false); return }
@@ -113,7 +108,7 @@ internal class BluetoothAudioHandoff(
                 if (value != null) publishPlaying(value) else publishPlaying(false)
             }
         } catch (error: Exception) {
-            // Future authenticated platform playback broadcasts may still establish playback.
+
             val firstFailure = !playbackQueryUnavailable
             playbackQueryUnavailable = true
             publishPlaying(false)
@@ -169,7 +164,6 @@ internal class BluetoothAudioHandoff(
         true
     }
 
-    // carlito | A disconnect may still be completing when focus is yielded.
     private fun restoreActive(profile: BluetoothProfile, deadline: Long = SystemClock.elapsedRealtime() + 5_000L) {
         if (closed || suppressed || proxy !== profile) return
         if (!restoreIfOwned(profile) && SystemClock.elapsedRealtime() < deadline)
@@ -200,12 +194,10 @@ internal class BluetoothAudioHandoff(
         private const val ACTION_PLAYING = "android.bluetooth.a2dp.profile.action.PLAYING_STATE_CHANGED"
         private const val STATE_PLAYING = 10
         private const val STATE_NOT_PLAYING = 11
-        // A2DP_SINK(11) 是隐藏 API，公开 SDK 的 BluetoothProfile 不含此常量（A2DP=2 只有源端），
-        // 数值取自 AOSP；getProfileProxy(11) 在支持 sink 角色的车机栈上返回 proxy，不支持则走兜底。
+
         private const val A2DP_SINK = 11
         private val leases = mutableMapOf<String, Lease>()
 
-        // 4.1 适配：getSystemService(Class) 是 API 23；18~22 走字符串服务名；16/17 回落默认适配器。
         @Suppress("DEPRECATION")
         private fun obtainAdapter(app: Context): BluetoothAdapter? = try {
             when {

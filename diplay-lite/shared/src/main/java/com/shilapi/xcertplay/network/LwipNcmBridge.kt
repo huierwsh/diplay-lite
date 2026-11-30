@@ -11,22 +11,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * Userspace NCM bridge backed by lwIP.
- *
- * Operates entirely in user space without requiring Android's VpnService or a Linux TUN interface.
- * Incoming Ethernet frames from USB CDC-NCM are passed to lwIP, which handles IPv6 Link-Local
- * addressing, NDP, TCP handshakes and TCP byte stream relaying directly into local loopback (127.0.0.1).
- */
 class LwipNcmBridge(
     private val ncm: NcmUsbBridge,
     private val hostMac: ByteArray,
     private val hostLinkLocal: String,
     private val onDebugLog: (String) -> Unit = {},
-    /**
-     * vc332 适配：竞品用 ChainStageEvent 同步进连接面板；我方无该类型，降级为
-     * 诊断回调（走 onDebugLog 同一通道，可被门② logcat 抓取），不改算法。
-     */
+
     private val onDiagnostic: (String) -> Unit = {},
     private val onError: (Throwable) -> Unit,
     @Volatile var mdnsResponder: LwipMdnsResponder? = null,
@@ -53,18 +43,12 @@ class LwipNcmBridge(
     private var mdnsAnswerLogBudget = 6
     private var unmatchedMdnsLogBudget = 6
 
-    // Issue #262 diagnostics: keep "the responder built an answer" separate from "the answer
-    // was actually queued for USB", so one failing log can pinpoint the broken link:
-    // answered>0 & txSent==answered -> answers crossed the bridge, fault is iPhone-side;
-    // answered>0 & txDropped>0 -> answers died at the USB TX queue; unmatched>0 -> queries
-    // arrived but matched nothing; calls==0 -> the iPhone never queried at all.
     private val mdnsAnswerCalls = AtomicInteger(0)
     private val mdnsAnsweredQueries = AtomicInteger(0)
     private val mdnsTxSent = AtomicInteger(0)
     private val mdnsTxDropped = AtomicInteger(0)
     private val mdnsUnmatchedQueries = AtomicInteger(0)
-    /** Last unmatched query name, kept in the summary: the per-name log lines are
-     *  budgeted and can be trimmed from a report; the tally must carry the evidence. */
+
     @Volatile private var lastUnmatchedName: String? = null
 
     private fun mdnsDiagSummary(): String =
@@ -89,11 +73,7 @@ class LwipNcmBridge(
     private val running = AtomicBoolean(false)
     private lateinit var ncmRxThread: Thread
     private lateinit var ncmTxThread: Thread
-    // Issue #187: lwIP's linkoutput runs on the native worker thread while holding the native
-    // ctx lock; doing blocking USB bulkTransfer there (up to 2s) convoys every other native
-    // call and can wedge a fragile USB host driver (whole-unit freeze on T3 cold-start wired).
-    // Hand TX frames to a dedicated thread instead; the queue is bounded so a wedged USB
-    // endpoint drops frames instead of growing without limit.
+
     private val txQueue = LinkedBlockingQueue<ByteArray>(TX_QUEUE_CAPACITY)
     private val droppedTxFrames = AtomicInteger(0)
     private var txDropLogBudget = 4
@@ -125,11 +105,9 @@ class LwipNcmBridge(
         }
     }
 
-    /** Ports with a live listener this session; TCP to any other port is stale traffic. */
-    // vc332：newKeySet 是 API24，改用 API1 的 newSetFromMap 以守住 minSdk16 红线。
     private val registeredTcpPorts: MutableSet<Int> =
         java.util.Collections.newSetFromMap<Int>(java.util.concurrent.ConcurrentHashMap<Int, Boolean>())
-    /** Issue #270: TCP packets aimed at a previous session's dataPort, counted for diagnosis. */
+
     val stalePortTcpPackets = AtomicInteger(0)
     private var stalePortLogBudget = 4
 
@@ -237,8 +215,7 @@ class LwipNcmBridge(
                         }
                     }
                     if (enqueued < mdnsAnswers.size) {
-                        // Do not claim "answered" when the answer never reached the TX queue
-                        // (#262): the drop is the diagnosis, not a success.
+
                         runCatching {
                             onDebugLog(
                                 "ncm mdns answer TX dropped enqueued=$enqueued of=${mdnsAnswers.size} " +
@@ -317,10 +294,7 @@ class LwipNcmBridge(
                         runCatching { onDebugLog(tcpMsg) }
                         runCatching { onDiagnostic(tcpMsg) }
                     }
-                    // Issue #270: after a session ends, the iPhone keeps sending TCP to the
-                    // previous session's video dataPort during the next attempt. Those packets
-                    // have no listener now; count them so a failing reconnect log shows whether
-                    // stale-session traffic is drowning the new attempt's SYN to 7000.
+
                     if (ipv6.payloadLength >= 44 && registeredTcpPorts.isNotEmpty()) {
                         val dstPort = ((frame[ipv6.payloadOffset + 42].toInt() and 0xff) shl 8) or
                             (frame[ipv6.payloadOffset + 43].toInt() and 0xff)
@@ -373,14 +347,12 @@ class LwipNcmBridge(
             val frame = EthernetIpv6Codec.buildRouterAdvertisement(
                 hostMac = hostMac,
                 peerMac = dstMac,
-                // vc333（域①）：RA 源必须为 link-local（RFC 4861）。native netif 实际持有
-                // fe80::1（lwip_ncm_relay.c:678-683），fd00::2 是 ULA 不合规；fe80::2 仅内核
-                // TUN 网卡持有，用户态 netif 没有，照抄内核样板会造出本机不存在的源。
-                hostIpv6 = fe80_1_Bytes,
+
+                hostIpv6 = hostLinkLocalBytes,
                 peerIpv6 = dstIp,
             )
             enqueueTxFrame(frame, tag = "ra")
-            val raMsg = "ncm queued Router Advertisement src=fe80::1 pio=fd00::/64 lifetime=0 for $dstIp to ${dstMac.macString()}"
+            val raMsg = "ncm queued Router Advertisement for $hostLinkLocal to ${dstMac.macString()}"
             Log.i(TAG, raMsg)
             runCatching { onDebugLog(raMsg) }
         } catch (error: Exception) {
@@ -417,20 +389,16 @@ class LwipNcmBridge(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         running.set(false)
-        // Final mDNS tally for the report (#262): survives even when nothing else logged.
+
         if (mdnsAnswerCalls.get() > 0 || mdnsUnmatchedQueries.get() > 0) {
             val msg = mdnsDiagSummary()
             Log.i(TAG, msg)
             runCatching { onDebugLog(msg) }
         }
         txQueue.clear()
-        // Stop the TX thread first so no new USB writes start; remaining queued frames
-        // are dropped with the link going down. Guard for a start() that threw before
-        // the thread was created.
+
         if (::ncmTxThread.isInitialized) join(ncmTxThread)
-        // Wait for the RX thread to finish its in-flight read and exit BEFORE closing NCM
-        // and releasing interfaces. Releasing an interface while a native bulkTransfer ioctl
-        // is active causes an uninterruptible driver deadlock on Allwinner T3 kernels.
+
         if (::ncmRxThread.isInitialized) join(ncmRxThread)
         lwipNative.destroy()
         ncm.close()
@@ -475,7 +443,7 @@ class LwipNcmBridge(
         const val NA_RETRY_INTERVAL_NANOS = 500_000_000L
         const val TX_QUEUE_CAPACITY = 64
         const val TX_POLL_MILLIS = 200L
-        /** Emit the mDNS diagnostic summary after every N answered/unmatched queries (#262). */
+
         const val MDNS_DIAG_LOG_EVERY = 5
     }
 }

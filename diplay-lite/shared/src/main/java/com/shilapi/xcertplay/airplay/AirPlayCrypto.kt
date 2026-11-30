@@ -14,7 +14,6 @@ import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
 import java.security.SecureRandom
 
-/** BouncyCastle-backed primitives for the CarPlay pairing and control channel. */
 object AirPlayCrypto {
     private const val MAC_BITS = 128
     private const val NONCE_SIZE = 12
@@ -102,7 +101,6 @@ object AirPlayCrypto {
         return if (outputLength == output.size) output else output.copyOf(outputLength)
     }
 
-    /** 12-byte nonce: four zero bytes followed by an eight-byte little-endian counter. */
     fun nonce64(counter: Long): ByteArray {
         val nonce = ByteArray(NONCE_SIZE)
         var value = counter
@@ -113,7 +111,6 @@ object AirPlayCrypto {
         return nonce
     }
 
-    /** 12-byte nonce from an eight-byte ASCII label placed after four zero bytes. */
     fun nonceLabel(label: String): ByteArray {
         val nonce = ByteArray(NONCE_SIZE)
         val ascii = label.asciiBytes()

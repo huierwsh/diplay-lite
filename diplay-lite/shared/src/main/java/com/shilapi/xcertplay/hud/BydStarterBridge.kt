@@ -10,7 +10,6 @@ import java.io.DataOutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** Test-only client of the user's explicitly ADB-started, navigation-only local bridge. */
 object BydStarterBridge {
     private const val TAG = "BYD-Starter-Bridge"
     private const val MAGIC = 0x42594431
@@ -54,7 +53,6 @@ object BydStarterBridge {
 
     fun clear(cancelDemo: Boolean = true) { latest = null; if (cancelDemo) demoStartMs = null }
 
-    /** Called only by the DUMP-protected debug receiver after the parked-demo request. */
     fun demonstrate(context: Context) {
         initialize(context)
         demoStartMs = SystemClock.elapsedRealtime()
@@ -69,7 +67,7 @@ object BydStarterBridge {
                 when {
                     now - demo < 8_000 -> Frame(1, 500, now)
                     now - demo < 16_000 -> Frame(2, 800, now)
-                    now - demo < 20_000 -> null // Explicitly show cleanup before resuming phone guidance.
+                    now - demo < 20_000 -> null
                     else -> { demoStartMs = null; null }
                 }
             } else latest?.takeIf { now - it.receivedMs < 6_000 }
@@ -96,7 +94,7 @@ object BydStarterBridge {
             send(1, frame.turn, frame.distance)
             notice("Connected to ADB starter; navigation writes acknowledged")
         } catch (error: Exception) {
-            close() // EOF makes the helper clear any guidance it owns.
+            close()
             retryAfterMs = SystemClock.elapsedRealtime() + 3_000
             notice("Waiting for ADB starter (${error.javaClass.simpleName}: ${error.message})")
         }

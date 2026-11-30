@@ -7,7 +7,6 @@ import java.io.StringReader
 import java.nio.charset.Charset
 import org.xmlpull.v1.XmlPullParser
 
-/** The small plist value set needed by Lockdown messages. */
 sealed class LockdownPlistValue {
     data class Dictionary(val entries: Map<String, LockdownPlistValue>) : LockdownPlistValue()
     data class Text(val value: String) : LockdownPlistValue()
@@ -22,13 +21,6 @@ sealed class LockdownPlistValue {
     }
 }
 
-/**
- * Blocking Lockdown plist framing over one already-connected USBMUX TCP byte stream.
- *
- * A frame is a four-byte big-endian XML plist byte length followed by UTF-8 XML. This class does
- * not pair, start a session or service, negotiate TLS, or establish any CarPlay/carkit session.
- * Calls may block and must run away from Android's main thread.
- */
 class LockdownPlistChannel(
     private val connection: BlockingDuplexByteStream,
     private val maximumMessageBytes: Int = DEFAULT_MAXIMUM_MESSAGE_BYTES,
@@ -48,19 +40,16 @@ class LockdownPlistChannel(
         }
     }
 
-    /** Sends one root dictionary as a length-prefixed XML plist. */
     fun send(message: LockdownPlistValue.Dictionary) = synchronized(ioLock) {
         checkOpen()
         sendLocked(message)
     }
 
-    /** Receives one root dictionary, consuming exactly one framed XML plist. */
     fun receive(timeoutMillis: Long = defaultTimeoutMillis): LockdownPlistValue.Dictionary = synchronized(ioLock) {
         checkOpen()
         receiveLocked(timeoutMillis)
     }
 
-    /** Sends [message] and receives its corresponding response without interleaving another request. */
     fun request(
         message: LockdownPlistValue.Dictionary,
         timeoutMillis: Long = defaultTimeoutMillis,
@@ -71,12 +60,6 @@ class LockdownPlistChannel(
         receiveLocked(timeoutMillis)
     }
 
-    /**
-     * Permanently closes this channel without closing its stream and transfers stream ownership.
-     *
-     * Detach is serialized after any active request and may succeed exactly once. Later channel
-     * operations fail as closed; later [close] calls are no-ops for the detached stream.
-     */
     fun detach(): BlockingDuplexByteStream = synchronized(ioLock) {
         synchronized(stateLock) {
             if (closed) {
@@ -214,7 +197,7 @@ class LockdownPlistChannel(
             "data" -> {
                 val encoded = simpleText(parser, "data").filterNot(Char::isWhitespace)
                 try {
-                    // API16 适配：java.util.Base64 是 API 26+，改用 android.util.Base64。
+
                     LockdownPlistValue.Data(Base64.decode(encoded, Base64.DEFAULT))
                 } catch (error: IllegalArgumentException) {
                     throw IphoneUsbException.Protocol("Invalid base64 Lockdown plist data")

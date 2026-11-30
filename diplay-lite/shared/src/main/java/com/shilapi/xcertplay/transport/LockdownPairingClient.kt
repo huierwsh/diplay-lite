@@ -4,25 +4,10 @@ import android.util.Log
 import java.io.IOException
 import java.security.GeneralSecurityException
 
-/**
- * Blocking, plaintext Lockdown pairing over an already-open USBMUX host.
- *
- * Call [pair] from a worker thread, never Android's main thread. This client owns only the
- * connection it creates: it closes the plist channel (and therefore that connection) after every
- * outcome, but leaves [Iap2UsbMuxHost] open for its caller. It neither persists material nor
- * starts a session, negotiates TLS, starts a service, or establishes any CarPlay/iAP2 session.
- */
 class LockdownPairingClient(
     private val host: Iap2UsbMuxHost,
 ) {
-    /**
-     * Fetches the two pairing inputs, generates the local record, and sends plaintext Pair.
-     *
-     * [totalTimeoutMillis] covers the entire operation, including a pending pairing dialog.
-     * [isCancelled] is checked between blocking protocol operations and while waiting to retry a
-     * pending dialog; it cannot interrupt an already-blocking plist read, which is bounded to
-     * five seconds. It is intentionally a small synchronous callback rather than a coroutine.
-     */
+
     @Throws(IphoneUsbException::class, LockdownPairingException::class, GeneralSecurityException::class)
     fun pair(
         label: String,
@@ -227,7 +212,6 @@ class LockdownPairingClient(
     }
 }
 
-/** Successful pairing material kept in memory only. Byte-array accessors return defensive copies. */
 class PairedRecord internal constructor(
     val pairRecord: LockdownPairRecord,
     escrowBag: ByteArray?,
@@ -240,9 +224,8 @@ class PairedRecord internal constructor(
     override fun toString(): String = "PairedRecord(redacted)"
 }
 
-/** Typed pairing failures; their messages never include pairing keys, certificates, or escrow data. */
 sealed class LockdownPairingException(message: String) : IOException(message) {
-    // Kotlin 1.8 无 data object，用普通 object（toString 默认含类名即可）。
+
     object Cancelled : LockdownPairingException("Lockdown pairing was cancelled")
     object TimedOut : LockdownPairingException("Lockdown pairing timed out")
     object UserDeniedPairing : LockdownPairingException("The user denied Lockdown pairing")

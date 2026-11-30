@@ -1,21 +1,8 @@
 package com.shilapi.xcertplay.iap2.wire
 
-/**
- * Pure CSM framing for iAP2 control-session bytes.
- *
- * CSM is `0x4040 | u16 length | u16 messageId | body`, big-endian and without a checksum.
- * The retained receive data is bounded to one largest-valid frame. This class deliberately has no
- * threading, I/O, link-engine, or message-specific knowledge.
- */
 class Iap2CsmFramer {
     private val receive = ReceiveBuffer(MAX_FRAME_BYTES)
 
-    /**
-     * Adds control-session bytes and returns every newly complete CSM frame.
-     *
-     * It tolerates arbitrary transport chunking, concatenated frames, garbage before `0x4040`, and
-     * invalid lengths below [HEADER_BYTES] by advancing one byte and searching again.
-     */
     fun offer(chunk: ByteArray): List<Iap2Frame> {
         if (chunk.isEmpty()) return emptyList()
 
@@ -106,7 +93,6 @@ class Iap2CsmFramer {
         private const val START_HIGH: Byte = 0x40
         private const val START_LOW: Byte = 0x40
 
-        /** Encodes one complete CSM frame from a message id and its header-excluded body. */
         fun encodeFrame(messageId: Int, payload: ByteArray): ByteArray {
             require(messageId in 0..0xffff) { "CSM message id must fit in u16" }
             require(payload.size <= MAX_BODY_BYTES) {
@@ -120,7 +106,6 @@ class Iap2CsmFramer {
             return frame
         }
 
-        /** Encodes one CSM parameter: `u16 length | u16 parameterId | payload`. */
         fun encodeParam(parameterId: Int, payload: ByteArray): ByteArray {
             require(parameterId in 0..0xffff) { "CSM parameter id must fit in u16" }
             require(payload.size <= MAX_PARAM_BYTES - Iap2Parameter.HEADER_BYTES) {
@@ -133,14 +118,9 @@ class Iap2CsmFramer {
             return parameter
         }
 
-        /** Splits a semantic frame into link payloads no larger than [linkChunkSize]. */
         fun splitForLink(frame: Iap2Frame, linkChunkSize: Int): List<ByteArray> =
             splitForLink(frame.encodedFrame(), linkChunkSize)
 
-        /**
-         * Splits exactly one complete CSM frame into link payloads no larger than [linkChunkSize].
-         * The complete frame is validated before any defensive-copy chunks are returned.
-         */
         fun splitForLink(completeFrame: ByteArray, linkChunkSize: Int): List<ByteArray> {
             require(linkChunkSize in 1..MAX_LINK_CHUNK_BYTES) {
                 "iAP2 link chunk size must be in 1..$MAX_LINK_CHUNK_BYTES"

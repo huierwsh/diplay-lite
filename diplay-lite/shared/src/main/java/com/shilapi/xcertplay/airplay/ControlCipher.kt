@@ -1,12 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/**
- * ChaCha20-Poly1305 framing for the CarPlay control channel.
- *
- * Each frame is [2-byte little-endian ciphertext length][ciphertext][16-byte tag]; the length
- * header is the AEAD associated data and each direction uses an 8-byte little-endian nonce
- * counter plus its own key.
- */
 class ControlCipher(private val readKey: ByteArray, private val writeKey: ByteArray) {
     data class Decrypted(val data: ByteArray, val rest: ByteArray)
 

@@ -2,7 +2,6 @@ package com.shilapi.xcertplay.airplay
 
 import kotlin.math.roundToInt
 
-/** Request a larger canvas for smaller CarPlay controls, then fit it to the same touch surface. */
 object CarPlayUiScale {
     const val DEFAULT = 100
     val presets = listOf(75, 85, DEFAULT, 115)
@@ -23,7 +22,7 @@ object CarPlayUiScale {
         fun pixels(value: Int): Int = ((value.toLong() * 100 / scale + 1) / 2 * 2).toInt()
         val width = pixels(display.widthPixels)
         val height = pixels(display.heightPixels)
-        // Never request an enlarged canvas beyond 4K. The host also checks its actual decoder.
+
         if (scale < DEFAULT && (maxOf(width, height) > 3840 || minOf(width, height) > 2160)) return display
         fun insets(value: AirPlayInsets?): AirPlayInsets? = value?.let {
             it.copy(

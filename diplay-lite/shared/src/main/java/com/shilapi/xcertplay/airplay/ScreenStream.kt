@@ -12,13 +12,6 @@ import java.util.concurrent.atomic.AtomicLong
 
 enum class VideoCodec { H264, H265 }
 
-/**
- * Receives one CarPlay screen stream on a TCP data port.
- *
- * Each message is a 128-byte AirPlayScreenHeader followed by a body: a clear VideoConfig
- * (avcC/hvcC) or a ChaCha20-Poly1305 sealed VideoFrame. The key is the DataStream output key
- * and the per-frame nonce is an 8-byte little-endian counter.
- */
 class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String) -> Unit = {}) : Closeable {
     interface Listener {
         fun onCodec(codec: VideoCodec) {}
@@ -43,13 +36,6 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
         return bound.localPort
     }
 
-    /**
-     * 端口绑定。
-     * **vc187**：原实现绑 `InetAddress.getByName("::")`，在 NCM（IPv6 link-local）链路上会抛
-     * `Can't bind to a link-local address without a scope id` ⇒ 每次建链都回退 IPv4
-     * （t3 20261025-212928 实测 24 次）。改为直接用 `InetSocketAddress(0)`（通配地址、不指名 `::`），
-     * 双栈行为不变但不再触发 scope 检查，消除无谓回退。
-     */
     private fun bindAnyPort(): ServerSocket {
         val primary = ServerSocket()
         primary.reuseAddress = true
@@ -128,8 +114,7 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
             }
             OP_VIDEO_CONFIG -> {
                 val (codec, codecData) = ScreenCodec.detectConfig(body)
-                // vc280（#2）：iPhone 起流时连发两次 VideoConfig 时，靠 head 区分「同一份
-                // avcC 重复投递」与「同长度不同内容」——后者会走重建解码器分支。
+
                 Log.i(
                     TAG,
                     "video codec config codec=$codec body=${body.size} data=${codecData.size} " +
@@ -166,18 +151,11 @@ class ScreenStream(private val key: ByteArray, private val onDiagnostic: (String
 private fun ByteArray.hexPrefix(length: Int): String =
     take(length).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
-/** Extracts the avcC/hvcC codec-data record from a VideoConfig payload. */
 object ScreenCodec {
     fun decryptFrame(key: ByteArray, counter: Long, header: ByteArray, body: ByteArray): ByteArray =
         if (body.size < TAG_SIZE) body
         else AirPlayCrypto.chachaOpen(key, AirPlayCrypto.nonce64(counter), body, header)
 
-    /**
-     * Replaces each four-byte NAL length with an Annex B start code in place.
-     *
-     * The payload is left untouched unless every length-prefixed NAL is valid, so malformed
-     * input keeps its original bytes for the normal decoder error path.
-     */
     fun lengthPrefixedToAnnexB(payload: ByteArray): ByteArray {
         if (payload.size < 4 || payload.startsWithStartCode()) return payload
 

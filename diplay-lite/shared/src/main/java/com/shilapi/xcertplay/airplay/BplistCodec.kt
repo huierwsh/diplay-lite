@@ -1,23 +1,11 @@
 package com.shilapi.xcertplay.airplay
 
-/**
- * Minimal Apple binary property list (bplist00) codec for the CarPlay control channel.
- *
- * It covers the subset the stack emits and reads: dictionaries, arrays, ASCII and UTF-16
- * strings, raw data, non-negative integers, 32/64-bit reals, and booleans. Dictionary keys are
- * serialized in insertion order, matching the reference implementation this stack targets.
- */
 object BplistCodec {
     private val magic = "bplist00".toByteArray(Charsets.US_ASCII)
 
-    // vc178（网络可控输入边界校验）：bplist 全部来自 AirPlay 控制通道的对端字节，
-    // 校验前直接拿字段寻址会把对端数据变成 NegativeArraySizeException / AIOOBE /
-    // StackOverflowError / OOM——JVM 内存安全不会破内存，但会让解码线程当场崩掉，
-    // 且崩溃点离真正原因很远。以下上限都远大于合法载荷（真实 plist 一般几十个对象）：
-    // 超限一律 IllegalArgumentException，由调用方归类为对端协议错误。
-    private const val MAX_OBJECTS = 1 shl 16 // 65536 个对象，合法载荷的两个数量级以上
-    private const val MAX_DEPTH = 32 // 嵌套深度上限，防递归爆栈
-    private const val MAX_INT_WIDTH = 8 // 整数/引用宽度上限（u64）
+    private const val MAX_OBJECTS = 1 shl 16
+    private const val MAX_DEPTH = 32
+    private const val MAX_INT_WIDTH = 8
 
     fun decode(bytes: ByteArray): Any? {
         require(bytes.size >= 40) { "bplist: too short" }
@@ -31,7 +19,7 @@ object BplistCodec {
         val numObjects = readBigEndianLong(bytes, (trailer + 8).toLong(), 8)
         val topObject = readBigEndianLong(bytes, (trailer + 16).toLong(), 8).toInt()
         val offsetTable = readBigEndianLong(bytes, (trailer + 24).toLong(), 8)
-        // numObjects 原为 u64 截断成 Int —— 截断后可能变小甚至变负，必须先判范围再 LongArray。
+
         require(numObjects >= 0 && numObjects <= MAX_OBJECTS) { "bplist: numObjects out of range ($numObjects)" }
         require(offsetTable >= 0) { "bplist: negative offset table ($offsetTable)" }
         require(
@@ -143,8 +131,6 @@ object BplistCodec {
         val nibble = markerByte and 0x0f
         position++
 
-        // count 一律按「剩余字节数」封顶：既防负值（copyOfRange 抛 NegativeArraySizeException），
-        // 也防超大计数把内存吃光（ArrayList(capacity) / LinkedHashMap(capacity) 同理）。
         fun readCount(): Int {
             if (nibble != 0x0f) return nibble
             require(position < bytes.size) { "bplist: truncated count marker" }
@@ -218,7 +204,7 @@ object BplistCodec {
             }
             0xd -> {
                 val count = readCount()
-                // 字典是 key 段 + value 段两段引用，各 count 个
+
                 requireSpan(count * 2 * refSize)
                 val dict = LinkedHashMap<String, Any?>(count)
                 for (i in 0 until count) {
@@ -313,7 +299,7 @@ object BplistCodec {
     }
 
     private fun readBigEndianLong(bytes: ByteArray, offset: Long, size: Int): Long {
-        // vc178：所有读取统一在这里做边界校验（原先直接下标访问，越界即 AIOOBE）。
+
         require(size >= 0 && size <= MAX_INT_WIDTH) { "bplist: bad read width $size" }
         val base = offset.toInt()
         require(offset >= 0 && base <= bytes.size - size) { "bplist: read out of range ($offset+$size)" }

@@ -1,13 +1,5 @@
 package com.shilapi.xcertplay.usbbt
 
-/**
- * vc181（外置 USB 蓝牙 C/D 批）：RFCOMM 挂接 L2CAP 的服务。
- * 移植自上游参考实现 usbbt.RfcommL2capService.java（onData 帧解析被上游 R8
- * 合并进合成类，此处还原为独立解析函数，逐字段对照上游口径）。
- *
- * [connectTo] 非空 = 主动方（对目标 server channel 发 SABM）；
- * 空 = 被动方（等对端 SABM）。
- */
 internal class RfcommL2capService(
     private val serverChannels: Set<Int>,
     private val log: (String) -> Unit,
@@ -60,20 +52,16 @@ internal class RfcommL2capService(
     }
 
     companion object {
-        /**
-         * 解析一帧（上游 WNafUtil 合并段还原）：
-         * addr EA=1、control 屏蔽 PF=0x10 后必须是 5 种已知类型、FCS 校验通过。
-         * UIH 且 PF 且非 DLCI 0 时 info 前多一个 credits 字节。
-         */
+
         fun parseFrame(data: ByteArray): RfcommFrames.Frame? {
             if (data.size < 4) return null
             val addr = data[0].toInt() and 0xff
             if (addr and 1 == 0) return null
             val control = data[1].toInt() and 0xff
-            val type = control and 0xef // 掩去 PF 位
+            val type = control and 0xef
             val pf = control and 0x10 != 0
             val lenByte = data[2].toInt() and 0xff
-            var headerBytes = 4 // addr + control + len(EA1) + fcs
+            var headerBytes = 4
             var length: Int
             if (lenByte and 1 != 0) {
                 length = lenByte ushr 1

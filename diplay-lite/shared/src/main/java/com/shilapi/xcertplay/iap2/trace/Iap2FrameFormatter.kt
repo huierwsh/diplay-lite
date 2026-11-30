@@ -14,13 +14,6 @@ enum class Iap2TraceDirection(val label: String) {
     RX("RX"),
 }
 
-/**
- * Human-readable rendering for the on-device iAP2 trace.
- *
- * Known endpoints use their field names and wire types. Unknown/medium-confidence endpoints still
- * show ordered parameter IDs and safe scalar/string/byte summaries, so no frame is invisible just
- * because it has not received a strict schema yet.
- */
 object Iap2FrameFormatter {
     private const val MAX_PARAMETERS = 80
     private const val MAX_STRING_CHARS = 240

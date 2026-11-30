@@ -18,11 +18,6 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
-/**
- * Pairing material assembled locally from Lockdown values already obtained by the caller.
- *
- * It deliberately has no transport dependency: it neither requests values nor sends Pair.
- */
 class LockdownPairRecord private constructor(
     val hostId: String,
     val systemBuid: String,
@@ -48,7 +43,6 @@ class LockdownPairRecord private constructor(
     val rootPrivateKeyPem: ByteArray get() = storedRootPrivateKeyPem.copyOf()
     val rootCertificatePem: ByteArray get() = storedRootCertificatePem.copyOf()
 
-    /** Builds only the nested Pair request value; EscrowBag is intentionally unavailable yet. */
     fun toPairRequestDictionary(): LockdownPlistValue.Dictionary = LockdownPlistValue.Dictionary(
         linkedMapOf(
             "DeviceCertificate" to LockdownPlistValue.Data(deviceCertificatePem),
@@ -62,7 +56,7 @@ class LockdownPairRecord private constructor(
     override fun toString(): String = "LockdownPairRecord(redacted)"
 
     companion object {
-        /** Rebuilds a record from previously persisted material; all PEM buffers are copied. */
+
         fun restore(
             hostId: String,
             systemBuid: String,
@@ -118,7 +112,6 @@ class LockdownPairRecord private constructor(
     }
 }
 
-/** Generates a Lockdown PairRecord from values supplied by the caller, without any USB I/O. */
 object LockdownPairRecordGenerator {
     @Throws(GeneralSecurityException::class, IllegalArgumentException::class)
     fun generate(
@@ -164,7 +157,6 @@ internal class CertificateMaterial(
     val rootCertificatePem: ByteArray get() = storedRootCertificatePem.copyOf()
 }
 
-/** Minimal Android/JCA implementation of the certificate profile used by the locked dependency. */
 private object CertificateMaterialGenerator {
     private const val RSA_KEY_BITS = 2048
     private const val CERTIFICATE_LIFETIME_SECONDS = 10L * 365 * 24 * 60 * 60
@@ -254,7 +246,6 @@ private object CertificateMaterialGenerator {
         return encoded
     }
 
-    /** JBR's CertificateFactory rejects the locked empty issuer DN, so verify the signed TBS directly. */
     private fun verifyGeneratedCertificate(tbs: ByteArray, signature: ByteArray, signingPublicKey: PublicKey) {
         val verifier = Signature.getInstance("SHA256withRSA").apply {
             initVerify(signingPublicKey)
@@ -299,7 +290,7 @@ private object CertificateMaterialGenerator {
         val end = "-----END RSA PUBLIC KEY-----"
         require(text.startsWith(begin) && text.endsWith(end)) { "Expected a PKCS#1 RSA public key" }
         val encoded = text.substring(begin.length, text.length - end.length).filterNot(Char::isWhitespace)
-        // API16 适配：java.util.Base64 是 API 26+，改用 android.util.Base64（输入已无空白）。
+
         val der = Base64.decode(encoded, Base64.DEFAULT)
         val outer = DerReader(der)
         val sequence = outer.readConstructed(0x30)
@@ -318,8 +309,7 @@ private object CertificateMaterialGenerator {
         if (commonName == null) sequence() else sequence(set(sequence(objectIdentifier("2.5.4.3"), utf8String(commonName))))
 
     private fun pem(label: String, der: ByteArray): ByteArray {
-        // API16 适配：Base64.getMimeEncoder(64, '\n') 不可用；android.util.Base64 只支持
-        // 固定 76 字符换行，这里用 NO_WRAP 编码后手工按 64 字符折行，保持 PEM 惯例。
+
         val encoded = Base64.encodeToString(der, Base64.NO_WRAP)
             .chunked(64)
             .joinToString("\n")

@@ -28,17 +28,6 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sqrt
 
-/**
- * 自定义 CarPlay 返回桌面图标（M6k23 页，迁移自设置页；M6k25 单 Activity 化为 page="caricon"）：
- * 预览 + 选择图库照片 → 自动进入裁剪页（拖动/双指缩放 + 方形取景框）→ 确认保存。
- * 裁剪输出 256×256 PNG，经 CarIconStore 落盘；品牌 logo 预置行与「默认图标」也在此页。
- * 零 XML、无 androidx、API16 安全（fork ImageCropActivity 的 Lite 适配版）。
- *
- * M6k25 迁移要点：图库选择改由 MainActivity.startActivityForResult（requestCode=1001）发起，
- * 结果经 MainActivity.onActivityResult → [onGalleryResult] 回流；原 Activity 的
- * setContentView 切视图改为 cropping 标记 + MainActivity.render() 重建；原 onDestroy 的
- * 线程池/位图清理收口到 [cleanup]（页面离开时调用）。返回（原 finish()）回到设置页。
- */
 class CarIconPage(private val activity: MainActivity) {
 
     private val executor = Executors.newSingleThreadExecutor()
@@ -47,19 +36,13 @@ class CarIconPage(private val activity: MainActivity) {
     private lateinit var preview: ImageView
     private var pendingUri: Uri? = null
 
-    /** true = 处于裁剪视图（选图后进入），buildRoot 据此分发主视图/裁剪视图。 */
     private var cropping = false
 
-    // 1.1.6：全品牌车标库（assets/car-logos，141 品牌）。
-    // vc95：原「全部品牌」独立网格页在部分车机无法预览清单（用户裁定），改为图标主页
-    // 内联 5×2 横向滑动栏直选；独立网格页机制（brandPicker/BrandAdapter）整体移除。
     private var brandIndex: List<BrandEntry> = emptyList()
     private val brandIconCache = HashMap<String, Bitmap>()
 
-    /** 车标索引行：assets 文件名 key / 英文名 / 中文名。 */
     private data class BrandEntry(val key: String, val en: String, val cn: String)
 
-    /** 滑动栏单元：raw 预置（rawResId 非空）或 assets 品牌（entry 非空）。 */
     private data class BrandTile(val en: String, val cn: String, val rawResId: Int?, val entry: BrandEntry?)
 
     private companion object {
@@ -72,7 +55,6 @@ class CarIconPage(private val activity: MainActivity) {
         else -> buildMainRoot()
     }
 
-    /** 页面离开时调用（原 onDestroy）：停解码线程并回收裁剪位图。 */
     fun cleanup() {
         executor.shutdownNow()
         if (::cropView.isInitialized) cropView.bitmap?.recycle()
@@ -82,16 +64,11 @@ class CarIconPage(private val activity: MainActivity) {
         }
     }
 
-    /** MainActivity.onActivityResult（requestCode=1001）转发：选图成功即进入裁剪页。 */
     fun onGalleryResult(resultCode: Int, data: Intent?) {
         if (resultCode != android.app.Activity.RESULT_OK || data?.data == null) return
         enterCrop(data.data!!)
     }
 
-    /**
-     * 系统返回键（1.1.1）：裁剪态先回图标主页（消费事件），主页态返回
-     * false 交由 MainActivity 走「三级页 → 设置页」层级。
-     */
     fun onBackKey(): Boolean {
         when {
             cropping -> {
@@ -102,13 +79,11 @@ class CarIconPage(private val activity: MainActivity) {
         }
     }
 
-    // ---------- 主页（预览 + 选图 + 品牌 + 默认） ----------
-
     private fun buildMainRoot(): View {
         applyOrientationMode(activity, LiteConfig.load(activity).orientationMode)
         val root = FrameLayout(activity).apply { setBackgroundColor(Ui.BG) }
         root.addView(buildMainView(), FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        // vc163：悬浮球已改为 MainActivity 全局常驻，本页不再自建。
+
         return root
     }
 
@@ -117,8 +92,7 @@ class CarIconPage(private val activity: MainActivity) {
             orientation = LinearLayout.VERTICAL
             setPadding(Ui.dip(activity, 16), Ui.dip(activity, 16), Ui.dip(activity, 16), Ui.dip(activity, 32))
         }
-        // M6k24：左上角返回按钮（回设置页）+ 标题同行。
-        // 1.1.1 UI：顶栏样式与设置页统一（白色返回图标 + 同字号标题），替换原 accent「‹ 返回」。
+
         val backRow = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL }
         backRow.addView(
             ImageView(activity).apply {
@@ -142,7 +116,6 @@ class CarIconPage(private val activity: MainActivity) {
             setPadding(0, Ui.dip(activity, 6), 0, 0)
         })
 
-        // 当前图标预览
         preview = ImageView(activity).apply { scaleType = ImageView.ScaleType.FIT_CENTER }
         preview.layoutParams = LinearLayout.LayoutParams(Ui.dip(activity, 72), Ui.dip(activity, 72)).apply {
             topMargin = Ui.dip(activity, 16)
@@ -161,7 +134,6 @@ class CarIconPage(private val activity: MainActivity) {
             (layoutParams as LinearLayout.LayoutParams).topMargin = Ui.dip(activity, 8)
         })
 
-        // 1.0.17：名称自定义（/info name + Bonjour 服务名，重连后生效）。
         column.addView(TextView(activity).apply {
             text = "显示名称"
             setTextColor(Ui.TEXT)
@@ -197,11 +169,6 @@ class CarIconPage(private val activity: MainActivity) {
             (layoutParams as LinearLayout.LayoutParams).topMargin = Ui.dip(activity, 8)
         })
 
-        // 品牌车标滑动栏（vc95）：5 列×2 行横向滑动直选，取代原单行厂家预置 + 「全部品牌」
-        // 跳页——部分车机网格页无法预览清单（用户裁定改内联）。BEI JING / Stellantis 为
-        // raw 独有（assets 索引无此二品牌）置顶，其余取 assets/car-logos 索引（141 品牌，
-        // 原预置的 BMW/BYD/Toyota 等直接用 assets 版本，不重复出牌）。
-        // 1.0.17 语义保留：选中即替换显示名称（用户手动改过也可再次覆盖）。
         column.addView(TextView(activity).apply {
             text = "品牌车标（左右滑动，点按应用）"
             setTextColor(Ui.TEXT)
@@ -211,7 +178,7 @@ class CarIconPage(private val activity: MainActivity) {
         if (brandIndex.isEmpty()) {
             brandIndex = loadBrandIndex()
             if (brandIndex.isEmpty()) {
-                // 取证点：车机报「无法预览清单」时优先核对这条——索引加载失败即资源缺失。
+
                 LiteLog.log("ui", "车标资源缺失：assets/car-logos 索引为空，滑动栏仅显示 raw 预置")
             }
         }
@@ -272,9 +239,6 @@ class CarIconPage(private val activity: MainActivity) {
         }
     }
 
-    // ---------- 品牌车标滑动栏（vc95，取代 1.1.6 独立网格页） ----------
-
-    /** 应用 raw 预置车标：读 raw 资源 → CarIconStore 校验落盘 + 名称替换（1.0.17 配对语义）。 */
     private fun applyRawPreset(rawResId: Int, brandName: String, nameInput: EditText) {
         val bytes = try {
             activity.resources.openRawResource(rawResId).use { it.readBytes() }
@@ -292,7 +256,6 @@ class CarIconPage(private val activity: MainActivity) {
         }
     }
 
-    /** assets 车标解码（带缓存；滑动栏直接复用，避免每次滑动重解码）。 */
     private fun brandIcon(entry: BrandEntry): Bitmap? {
         synchronized(brandIconCache) { brandIconCache[entry.key] }?.let { return it }
         return try {
@@ -304,7 +267,6 @@ class CarIconPage(private val activity: MainActivity) {
         }
     }
 
-    /** 读 assets/car-logos/index.tsv（key\ten\tcn，UTF-8）；容错跳过畸形行。 */
     private fun loadBrandIndex(): List<BrandEntry> {
         return try {
             activity.assets.open("$BRAND_ASSET_DIR/index.tsv").bufferedReader(Charsets.UTF_8).readLines()
@@ -317,7 +279,6 @@ class CarIconPage(private val activity: MainActivity) {
         }
     }
 
-    /** 应用品牌车标：assets 解码 → 中心补方 256×256 → CarIconStore 落盘 + 名称替换；onApplied 在应用成功后回调（UI 线程）。 */
     private fun applyBrand(entry: BrandEntry, onApplied: () -> Unit = {}) {
         executor.execute {
             val encoded = try {
@@ -381,12 +342,10 @@ class CarIconPage(private val activity: MainActivity) {
         activity.launchGalleryPicker()
     }
 
-    // ---------- 裁剪页 ----------
-
     private fun enterCrop(uri: Uri) {
         pendingUri = uri
         cropping = true
-        // 切换到裁剪视图：整页重建（原 setContentView）。
+
         activity.render()
     }
 
@@ -441,7 +400,7 @@ class CarIconPage(private val activity: MainActivity) {
                         bitmap?.recycle()
                         return@runOnUiThread
                     }
-                    // 期间页面被重建（旋转/切页）：丢弃本次结果，新一轮 buildCropRoot 会重新解码
+
                     if (!cropping || this@CarIconPage.cropView !== view) {
                         bitmap?.recycle()
                         return@runOnUiThread
@@ -511,10 +470,6 @@ class CarIconPage(private val activity: MainActivity) {
         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
     }
 
-    /**
-     * 方形取景裁剪视图（fork SquareCropView 的 Lite 适配，输出 256×256）：
-     * 单指拖动、双指缩放，图片被约束在取景框内；裁剪按取景框映射回原图取方形。
-     */
     private class SquareCropView(context: android.content.Context) : View(context) {
         private val imagePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val dimPaint = Paint().apply { color = Color.argb(145, 0, 0, 0) }

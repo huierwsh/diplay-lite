@@ -8,7 +8,6 @@ import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import java.io.IOException
 import kotlin.math.min
 
-/** The wireless transport identity advertised on the Bluetooth identification session. */
 class Iap2WirelessIdentification(
     val bluetoothMac: String,
     val ssid: String,
@@ -33,7 +32,6 @@ class Iap2WirelessIdentification(
     }
 }
 
-/** Required identity for the minimal wired or wireless iAP2 identification exchange. */
 data class Iap2IdentificationConfig(
     val name: String,
     val modelIdentifier: String,
@@ -41,20 +39,16 @@ data class Iap2IdentificationConfig(
     val serialNumber: String,
     val firmwareVersion: String,
     val hardwareVersion: String,
-    /** The iPhone USB interface used by CarPlay, supplied explicitly by the deployment. */
+
     val carPlayUsbInterfaceNumber: Int,
     val language: String = "en",
-    /** This app's own EA protocol identifier; it deliberately does not claim a CarPlay EA flag. */
+
     val externalAccessoryProtocol: String = "com.shilapi.xcertplay",
-    /** Non-null selects the wireless Bluetooth and WirelessCarPlay transport components. */
+
     val wireless: Iap2WirelessIdentification? = null,
-    /**
-     * vc102 USB bootstrap 无线升级：非空时识别帧带 group16(USB 传输) + group24(SSID) 双宣告——
-     * iAP2 会话承载在 USB 隧道，但向 iPhone 宣告本配件具备无线 CarPlay 能力（Apple 官方
-     * 「插 USB 弹提醒无线连接」流程）。与 [wireless] 互斥：wireless 走蓝牙承载，本字段走 USB。
-     */
+
     val usbWirelessUpgradeSsid: String? = null,
-    /** Advertises and enables iAP2 LocationInformation from the accessory to the phone. */
+
     val locationInformationEnabled: Boolean = false,
 ) {
     constructor(
@@ -111,7 +105,6 @@ data class Iap2IdentificationConfig(
     }
 }
 
-/** Identification failures distinguished from the underlying iAP2 transport failure. */
 sealed class Iap2IdentificationException(message: String) : IOException(message) {
     class Rejected(parameterIds: Set<Int>) : Iap2IdentificationException(
         "iAP2 identification rejected parameters ${parameterIds.sorted().joinToString(prefix = "[", postfix = "]") { "0x${it.toString(16).padStart(4, '0')}" }}; " +
@@ -125,14 +118,8 @@ sealed class Iap2IdentificationException(message: String) : IOException(message)
     )
 }
 
-/**
- * Synchronous accessory-side wired or wireless identification over an already owned CSM channel.
- *
- * This is intentionally only identification: it neither invokes MFi nor itself starts any
- * CarPlay, subscription, power, media, or UI service.
- */
 class Iap2IdentificationClient(private val session: Iap2Session) {
-    /** Waits for link negotiation, then completes the 1D00/1D01/1D02 exchange. */
+
     @Throws(IphoneUsbException::class, Iap2IdentificationException::class)
     fun identify(config: Iap2IdentificationConfig, timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS) {
         require(timeoutMillis in 1..MAXIMUM_TIMEOUT_MILLIS) {
@@ -168,11 +155,9 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
         private const val MAXIMUM_TIMEOUT_MILLIS = 5 * 60 * 1_000L
         private const val NANOS_PER_MILLISECOND = 1_000_000L
 
-        /** Builds the smallest honest LIVI-compatible wired or wireless IdentificationInformation. */
         fun identificationInformation(config: Iap2IdentificationConfig): Iap2Frame {
             val wireless = config.wireless
-            // vc102：USB bootstrap 形态——USB 承载 + 无线能力双宣告。供电通告 0xae03 保留
-            //（USB 线在给 iPhone 供电，与纯无线蓝牙承载的「删 0xae03」语义不同）。
+
             val usbUpgrade = config.usbWirelessUpgradeSsid != null
             val sentMessages = when {
                 config.locationInformationEnabled -> MESSAGES_SENT_BY_ACCESSORY + LOCATION_INFORMATION
@@ -234,8 +219,7 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
                         u8(3, config.carPlayUsbInterfaceNumber)
                         void(4)
                     }
-                    // vc102：USB bootstrap 追加 group24——iPhone 收到「USB 在线 + 无线 SSID」
-                    // 双宣告，是官方「下次连接可无线」提醒的识别帧基础。
+
                     config.usbWirelessUpgradeSsid?.let { ssid ->
                         group(24) {
                             u16(0, 1)
@@ -275,9 +259,9 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
                 group(30) {
                     u16(0, 42)
                     string(1, "RouteGuidance")
-                    // Without these limits the iPhone may omit road names from 0x5201/0x5202.
-                    u16(2, 64) // MaxCurrentRoadNameLength
-                    u16(4, 64) // MaxAfterManeuverRoadNameLength
+
+                    u16(2, 64)
+                    u16(4, 64)
                     u16(6, 8)
                 }
             }
@@ -289,37 +273,36 @@ class Iap2IdentificationClient(private val session: Iap2Session) {
             return min(MAXIMUM_TIMEOUT_MILLIS, (remainingNanos + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND)
         }
 
-        /* Include the authentication messages implemented by Iap2MfiAuthenticationClient. */
         private val MESSAGES_SENT_BY_ACCESSORY = intArrayOf(
-            0xaa01, // AuthenticationCertificate
-            0xaa03, // AuthenticationResponse
-            0x5000, // StartNowPlayingUpdates
-            0x5002, // StopNowPlayingUpdates
-            0x5200, // StartRouteGuidanceUpdates
-            0x5203, // StopRouteGuidanceUpdates
-            0xae00, // StartPowerUpdates
-            0xae02, // StopPowerUpdates
-            0x4157, // StartCommunicationsUpdates
-            0x4159, // StopCommunicationsUpdates
-            0x4154, // StartCallStateUpdates
-            0x4156, // StopCallStateUpdates
-            0xae03, // PowerSourceUpdate
-            0x4301, // CarPlayStartSession
+            0xaa01,
+            0xaa03,
+            0x5000,
+            0x5002,
+            0x5200,
+            0x5203,
+            0xae00,
+            0xae02,
+            0x4157,
+            0x4159,
+            0x4154,
+            0x4156,
+            0xae03,
+            0x4301,
         )
         private val MESSAGES_RECEIVED_FROM_PHONE = intArrayOf(
-            0xaa00, // RequestAuthenticationCertificate
-            0xaa02, // RequestAuthenticationChallengeResponse
-            0xaa04, // AuthenticationFailed
-            0xaa05, // AuthenticationSucceeded
-            0xea00, // StartExternalAccessoryProtocolSession
-            0xea01, // StopExternalAccessoryProtocolSession
-            0x5001, // NowPlayingUpdate
-            0x5201, // RouteGuidanceUpdate
-            0x5202, // RouteGuidanceManeuverUpdate
-            0xae01, // PowerUpdate
-            0x4158, // CommunicationsUpdate
-            0x4155, // CallStateUpdate
-            0x4300, // CarPlayAvailability
+            0xaa00,
+            0xaa02,
+            0xaa04,
+            0xaa05,
+            0xea00,
+            0xea01,
+            0x5001,
+            0x5201,
+            0x5202,
+            0xae01,
+            0x4158,
+            0x4155,
+            0x4300,
         )
         private const val POWER_SOURCE_UPDATE = 0xae03
         private const val CARPLAY_AVAILABILITY = 0x4300

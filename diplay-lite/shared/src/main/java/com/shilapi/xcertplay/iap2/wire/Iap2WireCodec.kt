@@ -2,13 +2,6 @@ package com.shilapi.xcertplay.iap2.wire
 
 import java.io.ByteArrayOutputStream
 
-/**
- * Big-endian scalar and string codecs shared by every iAP2 endpoint body.
- *
- * The codec intentionally contains no endpoint IDs or business defaults. Optional values are
- * represented by nullable arguments at the builder layer, so an omitted value never becomes a
- * zero-filled wire parameter.
- */
 object Iap2WireCodec {
     fun void(): ByteArray = ByteArray(0)
 
@@ -86,10 +79,6 @@ object Iap2WireCodec {
         return output
     }
 
-    // vc178（网络可控输入边界校验）：iAP2 报文体同样来自对端。原先 readUx/readIx 直接下标
-    // 访问，短报文越界即 AIOOBE——崩溃点离"对端发了畸形包"这个真因很远，且会被上层当成
-    // 未知内部错误。统一前置校验，越界抛 Iap2ProtocolException（它是 IOException，
-    // 走的是上层已有的"对端协议错误"处理路径，不是内部错误）。合法报文零行为变化。
     private fun requireSpan(bytes: ByteArray, offset: Int, width: Int) {
         if (offset < 0 || offset > bytes.size - width) {
             throw Iap2ProtocolException(

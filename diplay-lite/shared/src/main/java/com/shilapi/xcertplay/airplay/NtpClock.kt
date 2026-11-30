@@ -8,14 +8,6 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * CarPlay timing-port clock sync.
- *
- * The accessory drives a two-way RTCP-style exchange with the phone: PT_REQUEST (210) carries our
- * transmit timestamp and PT_RESPONSE (211) echoes it while adding the phone's receive and
- * transmit stamps. The resulting offset and round-trip time steer a local monotonic clock onto
- * the phone's media-clock domain, which /feedback reports.
- */
 class NtpClock(private val log: (String) -> Unit = {}) : Closeable {
     private val running = AtomicBoolean(false)
     private val socketLock = Any()
@@ -34,11 +26,9 @@ class NtpClock(private val log: (String) -> Unit = {}) : Closeable {
     private var pickOffset = 0.0
     private var pendingT1: BigInteger? = null
     private var synced = false
-    // vc94：offset 应用门控老化——低干扰期取到极小 RTT 后该值常驻延迟窗口，后续正常 RTT
-    // 永不满足 all{selectedRtt <= it}，offset 冻结、晶振漂移无界累积。记录上次应用时刻。
+
     private var lastAppliedAtNanos = System.nanoTime()
 
-    // 诊断计数（M4d）：确认时序交换是否真的发生（音频 RTP 依赖 NTP 时钟域）。
     private var requestsSent = 0
     private var responsesSeen = 0
     private var peerRequestsSeen = 0
@@ -47,7 +37,7 @@ class NtpClock(private val log: (String) -> Unit = {}) : Closeable {
 
     fun listen(): Int {
         check(!running.getAndSet(true)) { "NtpClock is already running" }
-        // API16 车机实测：绑 IPv6 通配 [::] 抛异常会让 AirPlay SETUP 返回 500，回退 IPv4 通配
+
         val bound = run {
             val candidate = DatagramSocket(null)
             try {
@@ -55,7 +45,7 @@ class NtpClock(private val log: (String) -> Unit = {}) : Closeable {
                 candidate.bind(InetSocketAddress(InetAddress.getByName("::"), 0))
                 candidate
             } catch (error: Exception) {
-                // bind 失败时已构造的 socket fd 必须关闭，否则每会话泄漏一个 fd
+
                 runCatching { candidate.close() }
                 log("listen bind [::] failed: ${error.message}; falling back to 0.0.0.0")
                 DatagramSocket(null).apply {
@@ -77,7 +67,6 @@ class NtpClock(private val log: (String) -> Unit = {}) : Closeable {
         log("sender started peer=${peerAddress.hostAddress}:$port")
     }
 
-    /** Now in the phone's synchronized clock domain, as an unsigned NTP64 value. */
     fun syncedNtp(): BigInteger = synchronized(clockLock) {
         ntpFromNanos(System.nanoTime() + clockOffsetNs)
     }
@@ -211,8 +200,7 @@ class NtpClock(private val log: (String) -> Unit = {}) : Closeable {
 
         synchronized(clockLock) {
             val useSample = delays.all { selectedRtt <= it }
-            // vc94：老化强制应用——OFFSET_AGING 内一次都没应用过 offset 时，无视门控采纳当前
-            // 样本并重置延迟窗口重新收敛，防极小 RTT 霸占窗口导致 offset 永久冻结。
+
             val aged = System.nanoTime() - lastAppliedAtNanos >= OFFSET_AGING_NANOS
             delays[delayIndex] = selectedRtt
             delayIndex = (delayIndex + 1) % DELAY_WINDOW
@@ -260,7 +248,7 @@ class NtpClock(private val log: (String) -> Unit = {}) : Closeable {
         const val SLEW_GAIN = 1.0 / 8.0
         const val DELAY_WINDOW = 8
         const val PICK_COUNT = 2
-        // vc94：offset 门控老化窗——60s 一次都没应用过则强制采纳当前样本重置窗口。
+
         const val OFFSET_AGING_NANOS = 60_000_000_000L
         const val TWO32_DOUBLE = 0x1_0000_0000L.toDouble()
     }

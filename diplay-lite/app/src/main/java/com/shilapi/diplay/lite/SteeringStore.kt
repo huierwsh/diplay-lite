@@ -6,12 +6,6 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 
-/**
- * 方控按键配置（M6k22，移植自上游 fork SteeringProfiles，JSON 与其完全同构）。
- *
- * Lite 裁剪：无上传 outbox / JobScheduler（不外发配置），无 AtomicFile（API17+，
- * 改用 临时文件+rename 原子写）。schema/backend 字段保留同构值，便于将来与上游互换。
- */
 internal data class SteeringBinding(
     val operation: String,
     val keyCode: Int,
@@ -33,7 +27,7 @@ internal data class SteeringBinding(
         .joinToString("\u0000") + "\u0000" + logContains.sorted().joinToString("\u0000")
 
     companion object {
-        // 1.0.29：音量+/- 走本地 AudioManager（车机媒体音量流），不经 CarPlay 协议。
+
         val operations = listOf("volume_up", "volume_down", "play_pause", "previous", "next", "siri")
 
         fun fromJson(json: JSONObject) = SteeringBinding(
@@ -46,7 +40,7 @@ internal data class SteeringBinding(
             }.orEmpty(),
         ).also {
             require(it.operation in operations && it.event in 0..4)
-            // key_event：设置页学习向导经本地 KeyEvent 学到的键（M6k25）
+
             require(it.source in listOf("broadcast", "logcat", "session", "key_event"))
             require(it.keyCode in 1..1_000_000 || (it.keyCode == 0 && it.source == "logcat" && it.logContains.isNotEmpty()))
             require(it.source != "logcat" || it.logTag.isNotBlank())
@@ -102,7 +96,6 @@ internal data class SteeringProfile(
     }
 }
 
-/** 方控配置持久化：filesDir/steering-profiles/ + SharedPreferences 记录当前 profile。 */
 internal object SteeringStore {
 
     private const val PREFS = "steering_profiles"

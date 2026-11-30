@@ -5,17 +5,6 @@ import java.io.IOException
 import java.util.ArrayDeque
 import kotlin.math.min
 
-/**
- * Blocking facade for an iAP2 link over a caller-supplied byte stream.
- *
- * [open] starts one worker.  That worker is the only code that drives [Iap2LinkEngine] or calls
- * [BlockingDuplexByteStream.send]/[BlockingDuplexByteStream.recv].  Callers may concurrently wait
- * for readiness, queue complete session-10 payloads, receive session-10 payloads, or close this
- * channel.  This class owns and closes [underlying].
- *
- * It deliberately does not parse CSM control messages or implement EA, file transfer, media, UI,
- * or any Lockdown setup.
- */
 class Iap2LinkChannel private constructor(
     private val underlying: BlockingDuplexByteStream,
     private val linkConfig: Iap2LinkConfig,
@@ -37,9 +26,6 @@ class Iap2LinkChannel private constructor(
     private var terminalFailure: Throwable? = null
     private var streamCloseStarted = false
 
-    // M6k6：链路生命周期环形记录。无线首握阶段 iPhone 静默掐线（EOF、零帧交换）时，
-    // awaitReady 路径原本不产生任何 trace（20:34 外测车机 8 轮全灭的日志即此形态），
-    // 这份记录让每次死亡都自带现场：发起了什么、收到了什么、死于哪个瞬间。
     private val linkTraceNotes = ArrayDeque<String>()
     private var workerStartNanos = 0L
 
@@ -47,7 +33,6 @@ class Iap2LinkChannel private constructor(
         isDaemon = true
     }
 
-    /** Waits until session 10 is writable; returns false on timeout or clean close, and throws on failure. */
     fun awaitReady(timeoutMillis: Long): Boolean {
         require(timeoutMillis >= 0) { "timeoutMillis must not be negative" }
         synchronized(lock) {
@@ -57,18 +42,12 @@ class Iap2LinkChannel private constructor(
         }
     }
 
-    /**
-     * The peer's negotiated maximum session-10 payload length, available after [awaitReady]
-     * returns true.  It excludes the nine-byte iAP2 header and one-byte payload checksum.
-     */
     fun peerMaxControlPayloadBytes(): Int? = synchronized(lock) { peerMaxControlPayloadBytes }
 
-    /** M6k6：链路事件环形记录快照，供上层在死亡路径导出现场。 */
     fun recentLinkTrace(): List<String> = synchronized(lock) { linkTraceNotes.toList() }
 
     private fun noteLink(event: String) = synchronized(lock) { noteLinkLocked(event) }
 
-    /** lock must already be held. */
     private fun noteLinkLocked(event: String) {
         if (linkTraceNotes.size >= LINK_TRACE_MAX) linkTraceNotes.removeFirst()
         val elapsedMs = if (workerStartNanos == 0L) {
@@ -79,11 +58,6 @@ class Iap2LinkChannel private constructor(
         linkTraceNotes += "+${elapsedMs}ms $event"
     }
 
-    /**
-     * Copies and queues one raw session-10 payload.  Returns false after close/termination or when
-     * the bounded command queue is full.  A peer LSP length violation is discovered by the worker
-     * when it reaches the engine and terminates the channel.
-     */
     fun sendControl(bytes: ByteArray): Boolean {
         require(bytes.size <= Iap2LinkEngine.MAX_PAYLOAD_BYTES) {
             "iAP2 control payload exceeds ${Iap2LinkEngine.MAX_PAYLOAD_BYTES} bytes"
@@ -95,10 +69,6 @@ class Iap2LinkChannel private constructor(
         }
     }
 
-    /**
-     * Like [sendControl], but waits for command-queue capacity.  CSM uses this to queue every
-     * fragment of one frame without converting link backpressure into a partial CSM write.
-     */
     internal fun sendControlAwaitCapacity(bytes: ByteArray, timeoutMillis: Long): Boolean {
         require(bytes.size <= Iap2LinkEngine.MAX_PAYLOAD_BYTES) {
             "iAP2 control payload exceeds ${Iap2LinkEngine.MAX_PAYLOAD_BYTES} bytes"
@@ -115,7 +85,6 @@ class Iap2LinkChannel private constructor(
         }
     }
 
-    /** Returns the next control payload; returns null on timeout or clean close, and throws on failure. */
     fun recvControl(timeoutMillis: Long): ByteArray? {
         require(timeoutMillis >= 0) { "timeoutMillis must not be negative" }
         synchronized(lock) {
@@ -128,11 +97,6 @@ class Iap2LinkChannel private constructor(
         }
     }
 
-    /**
-     * Marks the channel closed, directly closes its owned stream to break a blocking recv, then
-     * waits a bounded time for the worker.  Stream or worker failures are rethrown, including
-     * [Error]s; they are never silently discarded.
-     */
     override fun close() {
         synchronized(lock) {
             if (!closing) {
@@ -148,17 +112,12 @@ class Iap2LinkChannel private constructor(
                 lock.notifyAll()
             }
         }
-        // vc178：join 前先唤醒所有等在 lock 上的等待方（sendControlAwaitCapacity/recvControl）。
-        // 上面 closeUnderlyingOnce 只断了底层流的阻塞 recv，但等在本对象监视器上的调用方
-        // 依赖这里再广播一次才能带着 terminated 返回；漏掉会让它们干等到各自超时。
+
         synchronized(lock) {
             lock.notifyAll()
         }
         try {
-            // vc178：worker 单次循环最长可达 4s×4=16s（重试退避），而 join 原为 1s ⇒
-            // close 必然超时返回，worker 仍活着却已被当作"已关闭"，调用方随即重建链路，
-            // 新旧 worker 互抢同一个 stream（表现为有线 iAP2 偶发死链）。join 放宽到 3s：
-            // 既覆盖正常工作循环，也不至于让 close 长时间卡住调用线程。
+
             worker.join(CLOSE_JOIN_MILLIS)
         } catch (interrupted: InterruptedException) {
             Thread.currentThread().interrupt()
@@ -170,7 +129,7 @@ class Iap2LinkChannel private constructor(
         synchronized(lock) {
             failure = combineFailures(failure, terminalFailure)
         }
-        val toThrow = failure // Kotlin 1.8: 被 synchronized 闭包捕获的局部变量不可 smart cast
+        val toThrow = failure
         if (toThrow != null) throw toThrow
     }
 
@@ -246,13 +205,12 @@ class Iap2LinkChannel private constructor(
         }
     }
 
-    /** Returns false when a link terminal event has been observed. */
     private fun drainEvents(engine: Iap2LinkEngine): Boolean {
         while (true) {
             when (val event = engine.pollEvent() ?: return true) {
                 is Iap2LinkEngine.Event.Writable -> synchronized(lock) {
                     if (event.value) {
-                        // The engine only emits writable after validating this is positive.
+
                         peerMaxControlPayloadBytes = engine.peerSynchronization().maxLength - 10
                     }
                     ready = event.value && !terminated
@@ -319,7 +277,6 @@ class Iap2LinkChannel private constructor(
         lock.notifyAll()
     }
 
-    /** lock must already be held. */
     private fun throwTerminalFailureLocked() {
         terminalFailure?.let { throw it }
     }
@@ -339,11 +296,9 @@ class Iap2LinkChannel private constructor(
         }
     }
 
-    /** lock must already be held. */
     private fun hasCommandCapacityLocked(bytes: Int): Boolean =
         commands.size < MAX_PENDING_COMMANDS && bytes <= MAX_PENDING_COMMAND_BYTES - commandBytes
 
-    /** lock must already be held. */
     private fun enqueueCommandLocked(bytes: ByteArray): Boolean {
         if (!hasCommandCapacityLocked(bytes.size)) return false
         commands += Command(bytes)
@@ -352,7 +307,6 @@ class Iap2LinkChannel private constructor(
         return true
     }
 
-    /** lock must already be held. */
     private fun waitFor(timeoutMillis: Long, readyPredicate: () -> Boolean): Boolean {
         if (readyPredicate()) return true
         if (timeoutMillis == 0L) return false
@@ -375,11 +329,6 @@ class Iap2LinkChannel private constructor(
         return true
     }
 
-    /**
-     * vc243：只保留首个失败，不再 addSuppressed 串链。
-     * API19（T3 Android 4.4）的 Throwable.printStackTrace 对抑制链无环保护，
-     * 多次 close/失败聚合可能形成 A↔B 环并自递归到 StackOverflowError（实测崩溃根因）。
-     */
     private fun combineFailures(first: Throwable?, second: Throwable?): Throwable? {
         if (first == null) return second
         if (second == null) return first
@@ -390,7 +339,7 @@ class Iap2LinkChannel private constructor(
         private const val RECEIVE_CHUNK_BYTES = 8_192
         private const val RECEIVE_POLL_MILLIS = 100L
         private const val MINIMUM_RECEIVE_POLL_MILLIS = 1L
-        /** vc178：1s < worker 单次循环上限（4s×4 重试），放宽到 3s（见 close() 注释）。 */
+
         private const val CLOSE_JOIN_MILLIS = 3_000L
         private const val NANOS_PER_MILLISECOND = 1_000_000L
         private const val MAX_WAIT_MILLIS = Long.MAX_VALUE / NANOS_PER_MILLISECOND
@@ -410,25 +359,14 @@ class Iap2LinkChannel private constructor(
             controlSessionVersion = 2,
         )
 
-        /** Opens and immediately starts a wired iAP2 link, taking ownership of the supplied stream. */
         fun open(underlying: BlockingDuplexByteStream): Iap2LinkChannel =
             Iap2LinkChannel(underlying, WIRED_LINK_CONFIG, initiateNegotiation = true)
                 .also { it.worker.start() }
 
-        /**
-         * Opens a wireless RFCOMM link. LIVI sends the iAP2 marker but lets the phone initiate
-         * synchronization, and keeps acknowledgements enabled for Bluetooth.
-         */
         fun openWireless(underlying: BlockingDuplexByteStream): Iap2LinkChannel =
             Iap2LinkChannel(underlying, WIRELESS_LINK_CONFIG, initiateNegotiation = false)
                 .also { it.worker.start() }
 
-        /**
-         * [BT-PROBE] t3 蓝牙兼容实验：按 probeMode 轮换握手策略。
-         * mode 0 = 现行（发 Marker 并周期重发，等 iPhone 回 Marker 后协商）
-         * mode 1 = 静默等待（不发 Marker，纯等 iPhone 先发 Marker）
-         * mode 2 = 主动协商（发 Marker 后立即发 Sync，同 USB 有线时序）
-         */
         fun openWirelessProbe(underlying: BlockingDuplexByteStream, probeMode: Int): Iap2LinkChannel =
             when (probeMode) {
                 1 -> Iap2LinkChannel(
@@ -441,10 +379,6 @@ class Iap2LinkChannel private constructor(
                 else -> Iap2LinkChannel(underlying, WIRELESS_LINK_CONFIG, initiateNegotiation = false)
             }.also { it.worker.start() }
 
-        /**
-         * Opens the iAP2 link carried by an AirPlay type-130 tunnel. The accessory initiates
-         * synchronization and zero-acknowledgement mode matches the Wi-Fi transport.
-         */
         fun openTunnel(underlying: BlockingDuplexByteStream): Iap2LinkChannel =
             Iap2LinkChannel(underlying, WIRED_LINK_CONFIG, initiateNegotiation = true)
                 .also { it.worker.start() }

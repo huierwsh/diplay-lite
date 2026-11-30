@@ -8,29 +8,14 @@ import com.shilapi.xcertplay.airplay.toHexString
 import java.io.Closeable
 import java.nio.ByteBuffer
 
-/**
- * 麦克风上行帧编码器的公共接口。
- *
- * 两个实现同接口、可互换：
- *  · [OpusEncoder]（MediaCodec，API 29+ 才有 OPUS 编码器）
- *  · [NativeOpusEncoder]（内置 libopus 软件编码，本分支 API16 的兜底）
- * [MicrophoneUplink] 按"MediaCodec 优先、libopus 兜底"选择。
- */
 internal interface OpusFrameEncoder : Closeable {
     val available: Boolean
 
-    /** 编码一帧 PCM（20ms），返回若干 Opus access unit；失败返回空列表。 */
     fun encode(pcm: ByteArray): List<ByteArray>
 }
 
-/**
- * Encodes 20 ms chunks of 48 kHz mono PCM into raw Opus access units for the CarPlay
- * microphone uplink.
- */
 internal class OpusEncoder(bitrate: Int) : OpusFrameEncoder {
-    // M4m：本机没有 OPUS 编码器时**绝不**去 createEncoderByType —— C8815（API16）上厂商 OMX 层会
-    // 直接原生崩进程（同 codecComponentExists 的注释；T32 的闪退就是解码侧同一机制）。
-    // 代价只是麦克风上行不可用（Siri 没上行数据），不影响下行播放（那是解码路径）。
+
     private val codec: MediaCodec? = if (!codecComponentExists(MediaFormat.MIMETYPE_AUDIO_OPUS, encoder = true)) {
         Log.w(TAG, "Opus microphone encoder absent on this device; uplink disabled")
         null
@@ -56,7 +41,7 @@ internal class OpusEncoder(bitrate: Int) : OpusFrameEncoder {
                 Log.i(TAG, "Opus microphone encoder started bitrate=$bitrate")
                 created
             } catch (error: Exception) {
-                // configure/start 失败时已创建的 codec 必须释放，否则泄漏 native 组件
+
                 runCatching { created.release() }
                 throw error
             }
@@ -72,9 +57,6 @@ internal class OpusEncoder(bitrate: Int) : OpusFrameEncoder {
 
     override val available: Boolean get() = codec != null && !closed
 
-    /**
-     * Queues one 20 ms PCM frame and returns all Opus access units made available by the codec.
-     */
     override fun encode(pcm: ByteArray): List<ByteArray> {
         val codec = codec ?: return emptyList()
         if (closed) return emptyList()
@@ -85,7 +67,7 @@ internal class OpusEncoder(bitrate: Int) : OpusFrameEncoder {
             return emptyList()
         }
         if (inputIndex >= 0) {
-            // API16 适配：MediaCodec.getInputBuffer 是 API 21+，低版本用 getInputBuffers()[index]。
+
             val input = codecInputBuffer(codec, inputIndex)
             if (input == null || pcm.size > input.remaining()) {
                 codec.queueInputBuffer(inputIndex, 0, 0, presentationTimeUs, 0)
@@ -153,18 +135,15 @@ internal class OpusEncoder(bitrate: Int) : OpusFrameEncoder {
         try {
             codec.stop()
         } catch (_: Exception) {
-            // Best effort.
+
         }
         try {
             codec.release()
         } catch (_: Exception) {
-            // Best effort.
+
         }
     }
 
-    // ---- API16 兼容 helper ----
-
-    /** MediaCodec.getInputBuffer 是 API 21+，低版本改用 getInputBuffers()[index]（API 16）。 */
     private fun codecInputBuffer(codec: MediaCodec, index: Int): ByteBuffer? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             codec.getInputBuffer(index)
@@ -172,7 +151,6 @@ internal class OpusEncoder(bitrate: Int) : OpusFrameEncoder {
             codec.inputBuffers.getOrNull(index)
         }
 
-    /** MediaCodec.getOutputBuffer 是 API 21+，低版本改用 getOutputBuffers()[index]（API 16）。 */
     private fun codecOutputBuffer(codec: MediaCodec, index: Int): ByteBuffer? =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             codec.getOutputBuffer(index)

@@ -9,12 +9,6 @@ import com.shilapi.xcertplay.iap2.wire.Iap2ParameterList
 import com.shilapi.xcertplay.iap2.wire.Iap2ProtocolException
 import com.shilapi.xcertplay.iap2.wire.Iap2WireCodec
 
-/**
- * Ordered, schema-aware builder for one CSM body.
- *
- * The builder preserves insertion order and repeated IDs. When [endpoint] carries a schema, known
- * IDs and wire types are validated at [build]; schema-less/opaque endpoints remain fully usable.
- */
 class Iap2BodyBuilder private constructor(
     private val endpoint: Iap2Endpoint?,
     private val explicitMessageId: Int?,

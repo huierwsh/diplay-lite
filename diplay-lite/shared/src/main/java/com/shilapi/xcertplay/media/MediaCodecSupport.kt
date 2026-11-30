@@ -3,15 +3,9 @@ package com.shilapi.xcertplay.media
 import com.shilapi.xcertplay.airplay.VideoCodec
 import java.io.ByteArrayOutputStream
 
-/**
- * Pure byte helpers that convert the CarPlay screen/audio payloads into the
- * records Android MediaCodec and AudioTrack expect. Kept free of Android types
- * so they stay testable on the JVM.
- */
 object MediaCodecSupport {
     private val START_CODE = byteArrayOf(0x00, 0x00, 0x00, 0x01)
 
-    /** Splits an AVCDecoderConfigurationRecord into raw first SPS and first PPS. */
     fun avcParameterSets(codecData: ByteArray): Pair<ByteArray, ByteArray> {
         if (codecData.size < 7) return emptySet()
         var cursor = 6
@@ -22,12 +16,6 @@ object MediaCodecSupport {
         return (sps.firstOrNull() ?: ByteArray(0)) to (pps.firstOrNull() ?: ByteArray(0))
     }
 
-    /**
-     * Converts an HEVCDecoderConfigurationRecord (hvcC) into Annex B VPS/SPS/PPS CSD.
-     *
-     * Android video decoders expect the initialization data as NAL units with start codes,
-     * not as the raw ISO-BMFF hvcC record.
-     */
     fun hevcCodecSpecificData(codecData: ByteArray): ByteArray {
         if (codecData.size < HEVC_FIXED_RECORD_SIZE || codecData[0].toInt() != 1) {
             return ByteArray(0)
@@ -38,7 +26,7 @@ object MediaCodecSupport {
         val output = ByteArrayOutputStream()
         repeat(arrayCount) {
             if (cursor >= codecData.size) return ByteArray(0)
-            cursor += 1 // array_completeness, reserved, and nal_unit_type
+            cursor += 1
             if (cursor + 2 > codecData.size) return ByteArray(0)
             val nalUnitCount = readU16Be(codecData, cursor)
             cursor += 2
@@ -55,7 +43,6 @@ object MediaCodecSupport {
         return output.toByteArray()
     }
 
-    /** Converts CarPlay's length-prefixed NAL units into an Annex B byte stream. */
     fun toAnnexB(lengthPrefixed: ByteArray): ByteArray {
         if (lengthPrefixed.size >= 4 &&
             lengthPrefixed[0] == 0.toByte() &&
@@ -94,7 +81,6 @@ object MediaCodecSupport {
         return output
     }
 
-    /** IDR (AVC) or IRAP (HEVC) starts an independently decodable reference chain. */
     fun isRandomAccess(annexB: ByteArray, codec: VideoCodec): Boolean {
         var cursor = 0
         while (cursor + 3 < annexB.size) {
@@ -115,17 +101,11 @@ object MediaCodecSupport {
         return false
     }
 
-    /** Wraps one raw AAC-LC access unit in an MPEG-4 ADTS frame. */
     fun adtsFrame(accessUnit: ByteArray, sampleRate: Int, channels: Int): ByteArray {
-        // 与 adtsHeader 共用一份字节计算，避免两处实现漂移（帧长口径必须完全一致）。
+
         return adtsHeader(accessUnit.size, sampleRate, channels) + accessUnit
     }
 
-    /**
-     * vc178：只算 7 字节 ADTS 头（不含载荷）。供零拷贝路径使用——调用方把头与 RTP 载荷分片
-     * 分别写进 codec 输入缓冲，省掉「拷一份载荷 + 拼一份整帧」两次全量拷贝。
-     * 字节语义与 [adtsFrame] 逐字节一致（frameLength = accessUnitLength + 7）。
-     */
     fun adtsHeader(accessUnitLength: Int, sampleRate: Int, channels: Int): ByteArray {
         val frequencyIndex = aacFrequencyIndex(sampleRate)
         val channelConfig = channels.coerceIn(1, 7)
@@ -141,7 +121,6 @@ object MediaCodecSupport {
         return header
     }
 
-    /** Extracts one RFC 3640 AAC access unit from an RTP payload. */
     fun aacAccessUnit(rtpPayload: ByteArray): ByteArray {
         if (rtpPayload.size < 4) return ByteArray(0)
         val headerBits = readU16Be(rtpPayload, 0)
@@ -154,7 +133,6 @@ object MediaCodecSupport {
         return if (end <= start) ByteArray(0) else rtpPayload.copyOfRange(start, end)
     }
 
-    /** MPEG-4 sampling frequency index used by both ADTS and AudioSpecificConfig. */
     fun aacFrequencyIndex(sampleRate: Int): Int = when (sampleRate) {
         96_000 -> 0
         88_200 -> 1

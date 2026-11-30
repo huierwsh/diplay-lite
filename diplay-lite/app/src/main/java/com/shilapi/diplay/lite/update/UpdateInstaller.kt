@@ -9,10 +9,6 @@ import android.os.Build
 import com.shilapi.diplay.lite.LiteLog
 import java.io.File
 
-/**
- * vc248（FEAT-247-01 §7）：API16-23 用 `file://`，API24+ 用自定义 provider 的 `content://`；
- * 拉起系统安装器，不做静默安装。返回空串 = 已拉起；非空 = 需要用户先处理的提示（直接展示）。
- */
 internal object UpdateInstaller {
     private const val MIME_APK = "application/vnd.android.package-archive"
 

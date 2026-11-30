@@ -4,14 +4,6 @@ import com.shilapi.xcertplay.transport.BlockingDuplexByteStream
 import java.io.IOException
 import java.util.ArrayDeque
 
-/**
- * vc181（外置 USB 蓝牙 C/D 批）：RFCOMM 数据链路通道（DLC）。
- * 移植自上游参考实现 usbbt.RfcommDlc.java（本身即 BlockingDuplexByteStream）。
- *
- * 语义对齐 BluetoothRfcommDuplexStream：recv 超时 null、对端结束空数组、
- * send 阻塞等 credit/流控、close 幂等；切分保留（一次最多取 maxBytes）。
- * 所有状态在 session.lock 下变更；credit-based 流控收发双向（rx 起 7、tx 来自对端）。
- */
 internal class RfcommDlc internal constructor(
     val session: RfcommSession,
     val dlci: Int,
@@ -30,7 +22,6 @@ internal class RfcommDlc internal constructor(
     var pendingBytes = 0
     private val sendLock = Object()
 
-    /** PN 协商落地（incoming=true 表示对端主动开通道）。 */
     fun applyPnLocked(pn: RfcommFrames.Pn, maxFrameSize: Int, incoming: Boolean) {
         frameSize = minOf(if (pn.frameSize > 0) pn.frameSize else DEFAULT_FRAME_SIZE, maxFrameSize)
         creditBased = if (incoming) pn.convergence == 15 else pn.convergence == 14
@@ -48,7 +39,6 @@ internal class RfcommDlc internal constructor(
 
     fun isCreditBased(): Boolean = synchronized(session.lock) { creditBased }
 
-    /** 收帧后的 credit 补充帧（欠账 >3 且缓冲 <64KB 时补到 7）；无则 null。 */
     fun creditTopUpLocked(): ByteArray? {
         val rx = rxCredits
         if (!creditBased || ended || closing || rx > 3 || pendingBytes >= 65536) return null
@@ -157,7 +147,6 @@ internal class RfcommDlc internal constructor(
     companion object {
         private val EMPTY = ByteArray(0)
 
-        /** 默认帧长 127（上游 KNOB_NUDGE 常量，即经典 RFCOMM 默认）。 */
         const val DEFAULT_FRAME_SIZE = 127
     }
 }

@@ -4,7 +4,6 @@ import android.content.Context
 import android.util.Log
 import java.lang.reflect.InvocationTargetException
 
-/** Temporary HUD-test output using the installed factory SDK and the app's own identity. */
 internal class BydFactoryNavigationOutput(private val context: Context) {
     private var device: Any? = null
     private var disabled = false
@@ -34,7 +33,7 @@ internal class BydFactoryNavigationOutput(private val context: Context) {
                 logged = true
             }
         } catch (error: Exception) {
-            // If start succeeded but guidance failed, end our own navigation state once.
+
             clear()
             disabled = true
             val cause = (error as? InvocationTargetException)?.targetException ?: error

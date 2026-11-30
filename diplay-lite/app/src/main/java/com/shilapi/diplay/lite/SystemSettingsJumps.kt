@@ -2,20 +2,35 @@ package com.shilapi.diplay.lite
 
 import android.app.Activity
 import android.bluetooth.BluetoothAdapter
+import android.content.Context
 import android.content.Intent
+import android.net.wifi.WifiManager
 import android.provider.Settings
 import android.widget.EditText
 import android.widget.Toast
 import com.shilapi.xcertplay.vehicle.BondedDevicesResolver
 
-/**
- * M6k24：系统设置直达 + iPhone 蓝牙选择，主页快捷入口与热点配置页共用。
- * 全部从 HotspotConfigActivity 原实现抽取（行为不变，三级降级保留）。
- */
 object SystemSettingsJumps {
 
-    /** Wi-Fi 设置：WLAN 页 → 无线和网络 → 失败 toast。 */
     fun openWifiSettings(activity: Activity) {
+
+        HotspotRecovery.onWlanJump(activity)
+
+        val hotspotOn = try {
+            val wifi = activity.applicationContext
+                .getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            wifi != null && BootReceiver().wifiApState(wifi) == 13
+        } catch (error: Throwable) {
+            false
+        }
+        if (hotspotOn) {
+            Toast.makeText(
+                activity,
+                "进入系统 WLAN 设置可能中断当前车机热点",
+                Toast.LENGTH_LONG,
+            ).show()
+            LiteLog.log("ui", "Wi-Fi设置：提示可能中断热点（AP state=13）")
+        }
         val attempts = listOf(
             "WLAN 设置页" to Intent(Settings.ACTION_WIFI_SETTINGS),
             "无线和网络设置" to Intent(Settings.ACTION_WIRELESS_SETTINGS),
@@ -32,14 +47,6 @@ object SystemSettingsJumps {
         toast(activity, "本机无法打开 Wi-Fi 设置，请手动连接")
     }
 
-    /**
-     * 蓝牙设置：蓝牙页 → 系统设置首页 → 失败 toast。
-     *
-     * vc246（USB-246-08）更正：vc244 的前提「打开系统蓝牙页会让 framework 适配器进入
-     * 可被发现状态」**不成立**——本机框架蓝牙栈未编入内核（内核 config 无任何 CONFIG_BT*），
-     * t3-p1 只是设备型号名，适配器名下没有 HCI，因此不存在该状态；PIN 由车机内置的
-     * 杰理模块触发，与本 App 无关。跳转前的确认弹层保留（无害），文案改为如实说明。
-     */
     fun openBluetoothSettings(activity: Activity) {
         if (!LiteConfig.usbBtDongleOf(activity)) {
             startBluetoothSettings(activity)
@@ -71,7 +78,23 @@ object SystemSettingsJumps {
         }
     }
 
-    /** 热点设置：TetherSettings 组件 → 隐式 TETHER_SETTINGS → 无线和网络 → 失败 toast。 */
+    fun showHotspotInfo(activity: Activity) {
+        val config = LiteConfig.load(activity)
+        val ssid = config.ssid.ifBlank { "（未设置，详见设置页）" }
+        val password = config.password.ifBlank { "（未设置，详见设置页）" }
+        LiteLog.log("ui", "热点信息：已弹出凭据提示（网络名与密码不落日志）")
+        AppDialog.Builder(activity)
+            .setTitle("检查 iPhone 是否连上车机热点")
+            .setMessage(
+                "热点名：$ssid\n密码：$password\n\n" +
+                    "请在 iPhone 的「设置 → 无线局域网」里确认已经把该热点连上；" +
+                    "连上后画面会自动恢复，不需要重开本应用。\n\n" +
+                    "不要为了排查去改本机的系统 WLAN 设置——部分车机会在进入该页面时关掉热点。",
+            )
+            .setPositiveButton("知道了", null)
+            .show()
+    }
+
     fun openHotspotSettings(activity: Activity) {
         val attempts = listOf(
             "热点/网络共享页" to Intent().setClassName("com.android.settings", "com.android.settings.TetherSettings"),
@@ -90,11 +113,6 @@ object SystemSettingsJumps {
         toast(activity, "本机没有可直达的热点设置，请在系统设置里手动开启")
     }
 
-    /**
-     * 选择 iPhone（蓝牙）：已配对设备列表 + 手动输入 + 清除选择。
-     * 主页「选择 iPhone」与热点配置页「蓝牙选择」共用；选中经 [onPicked] 回调落盘
-     * （LiteConfig.saveBluetoothPick，全局一份，两处实时一致）。
-     */
     fun showIphonePickerDialog(activity: Activity, onPicked: (address: String, name: String) -> Unit) {
         val adapter: BluetoothAdapter? = try {
             BluetoothAdapter.getDefaultAdapter()
@@ -105,8 +123,7 @@ object SystemSettingsJumps {
             toast(activity, "本机没有蓝牙适配器，请手动输入地址")
             return
         }
-        // vc97：多源枚举——ECARX 平台 bondedDevices 失灵（FE-6 已配对却返回空）时
-        // root bt_config.conf 兜底，弹窗从「只剩手动输入」变回「已配对设备可选」。
+
         val entries = BondedDevicesResolver.resolve(adapter) { LiteLog.log("ui", it) }
         if (entries.isEmpty()) {
             LiteLog.log("ui", "蓝牙选择：无已配对设备（含 root 兜底）")

@@ -1,11 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/**
- * Builds the /info response the phone reads before it requests media streams.
- *
- * The declaration is complete on purpose: it must carry the display, audio formats/latencies,
- * CarPlay resource modes, and the HID input devices, otherwise the phone aborts the session.
- */
 object AirPlayInfoPlist {
     const val MAIN_UUID = "b7e6c5a0-1111-4000-8000-000000000001"
     const val ALT_UUID = "b7e6c5a0-2222-4000-8000-000000000002"
@@ -44,8 +38,7 @@ object AirPlayInfoPlist {
             "keepAliveSendStatsAsBody" to false,
             "modes" to modes(),
         )
-        // 1.1.3（bt_audio 试验）：keep_formats 变体在清音频位的同时保留音频声明键，
-        // 用于分辨 iOS 16+ 拒绝零音频会话的判定依据（features 位 vs 键缺失）。
+
         if (!config.disableAudioOutput || config.btAudioInfoVariant == "keep_formats") {
             info["audioLatencies"] = audioLatencies()
             info["audioFormats"] = audioFormats(
@@ -54,12 +47,7 @@ object AirPlayInfoPlist {
                 config.opusEncoderAvailable,
             )
         }
-        // fe6t5 试验（vc92，无开关直接关）：移除 "enhancedRequestCarUI" —— 它是 /info 层唯一
-        // 主动宣告「支持增强式 Siri 请求车机 UI」的声明位，疑为 FE-6 Siri 后无声
-        // （iPhone 进 Siri 拆媒体音频流、结束后不再重发 SETUP，diplay-20261015-110554 实证）
-        // 的协商载体。注意：SETUP 响应的 enabledFeatures 本就只回基础能力（不回 enhancedSiri），
-        // TS7/8815 与 FE-6 在该通路上完全一致，故关闭点收敛到 extendedFeatures。
-        // 若试验导致会话被拒/回退，恢复值为 listOf("vocoderInfo", "enhancedRequestCarUI")。
+
         info["extendedFeatures"] = listOf("vocoderInfo")
         info["displays"] = displays
         info["hidDevices"] = listOf(
@@ -141,29 +129,20 @@ object AirPlayInfoPlist {
         val opus = 0x70000000
         val aacLc = if (is48) 0x800000 else 0x400000
         val pcmInput = if (microphone) pcmMono else null
-        // M4i（T26 + M4h 结论）：iPhone 对"带无线输入的流"要求**上下行 OPUS 位一致**——
-        //   K60 基线(out/in 都带) → 建流；T26(out/in 都不带) → 零流；M4h(out 带 / in 不带) → 仍零流。
-        // 所以上行也声明 OPUS，让双向一致以换取 iPhone 建流。
-        // 代价：上行会协商 OPUS 而本机（API<29）编不出来 —— 只影响电话/Siri 的麦克风，不阻塞播放。
+
         val wirelessInput = if (microphone) pcmMono or opus else null
 
         return listOf(
             format(100, "compatibility", pcm, pcmInput),
             format(101, "compatibility", pcm),
-            // 带无线输入的三条流：上下行都带 OPUS（双向一致 = iPhone 建流的条件）。
+
             format(100, "default", pcm or opus, wirelessInput),
-            // ⚠️ 已回退 M4n 的"不带无线输入的槽位一律只声明 PCM"实验（实测失败，勿重做）：
-            //   M4n 把 100/alert、101/default 的 OPUS 位清成 `pcm`，期望逼 iPhone 发 LPCM 让 C8815
-            //   的导航出声。实测（M4o 日志 logs/20261003）：/info 变成 out=0xc3fc 后，iPhone
-            //   **整场一条音频流都不建**（连 type=102 音乐流都没有）⇒ 8815 彻底无声，与 T26 现象一致。
-            //   对照 M4k：同样的会话里 100/alert、101/default 带 OPUS（0x7000c3fc）时音乐正常出声。
-            //   结论：**OPUS 位是 iPhone 开启整个音频面的前提**，不能为"换 PCM"而清掉任何一条槽的 OPUS。
-            //   代价保留：本机无 OPUS 解码器 ⇒ 导航/Siri 走 OPUS 时静音（但不崩，见 codecComponentExists 守卫）。
+
             format(100, "alert", pcm or opus),
             format(100, "media", pcm),
             format(100, "telephony", pcmMono or opus, wirelessInput),
             format(100, "speechRecognition", pcmMono or opus, wirelessInput),
-            // T30 实测：导航/提示音落在这个槽（`type=101 audioType=default codec=OPUS`）。
+
             format(101, "default", pcm or opus),
             format(102, "media", aacLc),
         )
@@ -205,8 +184,7 @@ object AirPlayInfoPlist {
     }
 
     private fun areaDict(display: AirPlayDisplayConfig, dockEdge: Int? = null): Map<String, Any?> {
-        // The session SETUP response enables "viewAreas", so /info must always describe one.
-        // A display without custom insets uses the full panel for both the view and safe areas.
+
         val view = display.viewArea ?: AirPlayInsets()
         val width = display.widthPixels
         val height = display.heightPixels
@@ -225,7 +203,7 @@ object AirPlayInfoPlist {
             "drawUIOutsideSafeArea" to (display.safeAreaDrawOutside ?: true),
         )
         result["safeArea"] = safeArea
-        // vc331 ②：状态栏位置（null 时不写该键，保持 vc330 默认 /info 逐字一致）。
+
         dockEdge?.let { result["viewAreaStatusBarEdge"] = it }
         return result
     }

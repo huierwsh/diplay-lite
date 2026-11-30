@@ -1,11 +1,5 @@
 package com.shilapi.xcertplay.transport
 
-/**
- * Untagged Ethernet II framing around IPv6 payloads, the shape NCM datagrams carry.
- *
- * The NCM data path moves raw Ethernet frames. This codec is the seam the later Android VPN layer
- * uses to exchange IPv6 packets with the phone; it does not create or own a network interface.
- */
 object EthernetIpv6Codec {
     const val ETHERTYPE_IPV6 = 0x86dd
     const val MAC_BYTES = 6
@@ -24,7 +18,6 @@ object EthernetIpv6Codec {
         val payloadLength: Int,
     )
 
-    /** Returns null for tagged frames, non-IPv6 frames, or truncated input. */
     fun parseIpv6(frame: ByteArray): Ipv6Frame? {
         if (frame.size < HEADER_BYTES || readU16(frame, 12) != ETHERTYPE_IPV6) return null
         return Ipv6Frame(
@@ -34,7 +27,6 @@ object EthernetIpv6Codec {
         )
     }
 
-    /** Returns an allocation-light view for callers that can consume the payload in place. */
     fun parseIpv6View(frame: ByteArray): Ipv6FrameView? {
         if (frame.size <= HEADER_BYTES || readU16(frame, 12) != ETHERTYPE_IPV6) return null
         return Ipv6FrameView(
@@ -57,7 +49,6 @@ object EthernetIpv6Codec {
         return frame
     }
 
-    /** Maps an IPv6 multicast destination to its Ethernet 33:33:xx:xx:xx:xx address. */
     fun multicastDestinationMac(ipv6: ByteArray): ByteArray? {
         if (ipv6.size < IPV6_HEADER_BYTES || (ipv6[0].toInt() ushr 4 and 0x0f) != 6) return null
         if ((ipv6[IPV6_DESTINATION_OFFSET].toInt() and 0xff) != 0xff) return null
@@ -71,11 +62,6 @@ object EthernetIpv6Codec {
         )
     }
 
-    /**
-     * A TUN interface has no layer-2 address, so Android emits Neighbor Advertisements without a
-     * Target Link-Layer Address option. Add the option required by the Ethernet peer and repair
-     * the IPv6 payload length and ICMPv6 checksum.
-     */
     fun addNeighborAdvertisementTargetMac(ipv6: ByteArray, hostMac: ByteArray): ByteArray {
         require(hostMac.size == MAC_BYTES) { "hostMac must be $MAC_BYTES bytes" }
         if (ipv6.size < ICMPV6_NA_MIN_BYTES || (ipv6[0].toInt() ushr 4 and 0x0f) != 6) return ipv6
@@ -111,17 +97,12 @@ object EthernetIpv6Codec {
         return result
     }
 
-    /**
-     * vc332：用户态 lwIP NCM 需要自己构造 NDP 应答（lwIP 内无真实网卡，且我方 ULA
-     * 地址不在内核 NDP 表里）。以下解析/构造逻辑与竞品 STABLE-2_1_3 实现一致。
-     */
     data class ParsedNeighborSolicitation(
         val sourceIp: ByteArray,
         val targetIp: ByteArray,
         val sourceMac: ByteArray?,
     )
 
-    /** Parses an ICMPv6 Neighbor Solicitation from [packet] starting at [offset]; null otherwise. */
     fun parseNeighborSolicitation(
         packet: ByteArray,
         offset: Int,
@@ -153,7 +134,6 @@ object EthernetIpv6Codec {
         return ParsedNeighborSolicitation(sourceIp, targetIp, sourceMac)
     }
 
-    /** Builds an Ethernet II frame carrying an ICMPv6 Neighbor Advertisement (RFC 4861 §4.4). */
     fun buildNeighborAdvertisement(
         hostMac: ByteArray,
         peerMac: ByteArray,
@@ -179,7 +159,7 @@ object EthernetIpv6Codec {
         val icmpOffset = IPV6_HEADER_BYTES
         ipv6[icmpOffset] = ICMPV6_NEIGHBOR_ADVERTISEMENT.toByte()
         ipv6[icmpOffset + 1] = 0
-        // Flags: R=0x80, S=0x40, O=0x20；solicited 置 S+O，unsolicited 只置 O。
+
         ipv6[icmpOffset + 4] = ((if (solicited) 0x60 else 0x20) or (if (isRouter) 0x80 else 0)).toByte()
         hostIpv6.copyInto(ipv6, icmpOffset + 8)
 
@@ -191,23 +171,19 @@ object EthernetIpv6Codec {
         return build(hostMac, peerMac, ipv6)
     }
 
-    /** Builds an Ethernet II frame carrying an ICMPv6 Router Advertisement (RFC 4861 §4.2). */
     fun buildRouterAdvertisement(
         hostMac: ByteArray,
         peerMac: ByteArray,
         hostIpv6: ByteArray,
         peerIpv6: ByteArray,
-        routerLifetimeSec: Int = 0,
+        routerLifetimeSec: Int = 1800,
     ): ByteArray {
         require(hostMac.size == MAC_BYTES) { "hostMac must be $MAC_BYTES bytes" }
         require(peerMac.size == MAC_BYTES) { "peerMac must be $MAC_BYTES bytes" }
         require(hostIpv6.size == 16) { "hostIpv6 must be 16 bytes" }
         require(peerIpv6.size == 16) { "peerIpv6 must be 16 bytes" }
 
-        // vc333（域①·修订甲案）：RA 头 16B + SLLA 8B + PIO 32B = 56B。PIO 字节布局照抄
-        // 内核样板 WiredMdnsResponder.buildRa()（只读复用）：iPhone 需 PIO 才能把
-        // fd00::/64 当 on-link + autonomous 前缀自动配地址；lifetime=0 表示不再当默认路由。
-        val icmpPayloadBytes = 56
+        val icmpPayloadBytes = 24
         val ipv6 = ByteArray(IPV6_HEADER_BYTES + icmpPayloadBytes)
         ipv6[0] = 0x60.toByte()
         putU16(ipv6, IPV6_PAYLOAD_LENGTH_OFFSET, icmpPayloadBytes)
@@ -223,21 +199,9 @@ object EthernetIpv6Codec {
         ipv6[icmpOffset + 5] = 0
         putU16(ipv6, icmpOffset + 6, routerLifetimeSec)
 
-        // SLLA option（保留：iPhone NDP 仍需链路层地址）
         ipv6[icmpOffset + 16] = 1
         ipv6[icmpOffset + 17] = 1
         hostMac.copyInto(ipv6, icmpOffset + 18)
-
-        // PIO option（type=3, len=4×8B=32B），起于 icmpOffset+24
-        val pioOffset = icmpOffset + 24
-        ipv6[pioOffset] = 3
-        ipv6[pioOffset + 1] = 4
-        ipv6[pioOffset + 2] = 64 // prefix length = /64
-        ipv6[pioOffset + 3] = 0xC0.toByte() // flags: L=1 (on-link) + A=1 (autonomous)
-        putU32(ipv6, pioOffset + 4, 86400) // valid lifetime
-        putU32(ipv6, pioOffset + 8, 14400) // preferred lifetime
-        // +12..+15 reserved 保持 0
-        hostIpv6.copyInto(ipv6, pioOffset + 16) // prefix：与内核样板同构，用全 16B
 
         writeIcmpv6Checksum(ipv6)
         return build(hostMac, peerMac, ipv6)

@@ -1,9 +1,5 @@
 package com.shilapi.xcertplay.network
 
-// vc156（移植自上游 0.2.21 WifiP2pLegacyChannels.kt）：SDK<29 时经隐藏 API setWifiP2pChannels
-// 反射钉住 listen 信道 6 + 期望操作信道。反射查找/调用全程 try-catch（NoSuchMethod → 返回 false），
-// 结果未知的场合抛 [LegacyChannelOutcomeUnknown] 阻止盲目重试污染 supplicant 状态。
-
 import android.net.wifi.p2p.WifiP2pManager
 import java.io.IOException
 import java.lang.reflect.InvocationTargetException
@@ -74,8 +70,7 @@ internal object WifiP2pLegacyChannels {
         }
         if (!completed) {
             diagnostic("Wi-Fi P2P legacy channel callback timeout requestedChannel=$operatingChannel")
-            // The command may already have changed the shared supplicant state. A retry
-            // cannot safely treat an unanswered asynchronous request as a rejection.
+
             throw LegacyChannelOutcomeUnknown("Wi-Fi Direct channel selection did not respond")
         }
         return completed && accepted.get()

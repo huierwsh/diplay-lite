@@ -19,38 +19,16 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * 系统诊断（1.1.4 重做）：面向用户的中文硬件检测 + 连接方式建议。
- *
- * 两档流程：
- *   ① 首启快检（quickCheckIfDue）：新装无检测记录时自动触发——纯自动零副作用项
- *      （系统版本/ROOT/ADB/蓝牙角色/Wi-Fi 热点只读/USB 静态），人工项在报告标「待复测」。
- *   ② 设置页复测（run）：确认框 → 逐项检测弹窗（自动项超时保护；人工项不计时等用户点
- *      「下一步」）→ 总报告（规则矩阵出连接建议 + 上传诊断日志入口）。
- *
- * 判定矩阵（无线 CarPlay 前提 = 热点可开 + 蓝牙可连；Wi-Fi STA 只有中继模式才需要）：
- *   热点可 + 蓝牙可        → 支持无线 CarPlay（推荐）+ USB 直连
- *   热点可 + 蓝牙不可      → USB 直连；无线需检修/加装外置蓝牙模块
- *   热点不可 + Wi-Fi 可    → USB 直连（热点或因互斥被 Wi-Fi 占用，关 Wi-Fi 后可复测）
- *   热点不可 + Wi-Fi 不可  → 仅 USB 直连
- * 附加：蓝牙无 A2DP sink → 「蓝牙音频+CarPlay 仅支持手动切换，不建议首选」；
- *       cdc_ncm 常驻且无 root → USB 可能被系统驱动占用，提示需 ROOT。
- *
- * 原始取证数据（getprop/ps/USB 拓扑/su 指纹/su-b64）仅写入 LiteLog 不上屏。
- */
 internal object Diagnostics {
 
     private const val PREFS = "diplay_diag"
     private const val KEY_REPORTED = "reported"
-    private const val BT_PROFILE_A2DP_SINK = 10 // BluetoothProfile.A2DP_SINK（API 11+ 常量值）
+    private const val BT_PROFILE_A2DP_SINK = 10
     private const val AP_STATE_ENABLED = 13
     private const val AP_STATE_ENABLING = 12
 
     private val running = AtomicBoolean(false)
 
-    // ---------- 对外入口 ----------
-
-    /** 设置页复测：完整流程。onUpload = 报告页「上传诊断日志」回调（设置页接 Gitee 上传）。 */
     fun run(activity: Activity, onUpload: (() -> Unit)? = null) {
         if (!running.compareAndSet(false, true)) {
             toast(activity, "系统诊断进行中，请等待完成")
@@ -73,16 +51,15 @@ internal object Diagnostics {
             .show()
     }
 
-    /** 首启快检：无检测记录 → 主界面就绪且无会话时延迟 5 秒弹开始确认（用户可跳过）。 */
     fun quickCheckIfDue(activity: Activity) {
         if (running.get()) return
         val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         if (prefs.getBoolean(KEY_REPORTED, false)) return
         activity.window.decorView.postDelayed({
             if (running.get()) return@postDelayed
-            // 会话进行中不触发：保留未检测标志，下次 onResume 再试。
+
             if (LiteState.phase != LiteState.Phase.IDLE) return@postDelayed
-            // isDestroyed 需 API 17（Lite 目标 API 16 起步），加版本护栏。
+
             if (activity.isFinishing || (Build.VERSION.SDK_INT >= 17 && activity.isDestroyed)) return@postDelayed
             quickCheckConfirm(activity)
         }, 5000)
@@ -102,9 +79,6 @@ internal object Diagnostics {
             .show()
     }
 
-    // ---------- 流程主体 ----------
-
-    /** 首启快检：纯自动零副作用项 → 报告（人工项标「待复测」）。 */
     private fun quickCheck(activity: Activity) {
         val steps = ArrayList<Pair<String, String>>()
         try {
@@ -134,7 +108,6 @@ internal object Diagnostics {
         }
     }
 
-    /** 设置页复测：逐项检测弹窗（人工项等用户），完成后报告 + 后台静默取证。 */
     private fun fullCheck(activity: Activity, onUpload: (() -> Unit)?) {
         val panel = ProgressPanel(activity)
         Thread {
@@ -158,7 +131,6 @@ internal object Diagnostics {
                 val netRead = detectNetworkReadOnly(activity)
                 steps.add("Wi-Fi" to netRead.wifiSummary.also { panel.mark("Wi-Fi", it) })
 
-                // USB：静态秒出；动态需要 iPhone 插入——人工步骤不计时，等用户点下一步/跳过。
                 panel.mark("USB", "检测中…")
                 val usb = detectUsbStatic()
                 var usbDynamic = "未检测（跳过）"
@@ -169,7 +141,6 @@ internal object Diagnostics {
                 steps.add("USB" to (usb.summary + "\n　动态检测：" + usbDynamic)
                     .also { panel.mark("USB", it) })
 
-                // 热点实测：最后一项（会动 Wi-Fi/热点，测完恢复原状，约 15 秒）。
                 panel.mark("热点实测", "检测中（约 15 秒，期间 Wi-Fi 会短暂关闭）…")
                 val hotspot = detectHotspotMeasured(activity)
                 steps.add("热点实测" to hotspot.summary.also { panel.mark("热点实测", it) })
@@ -181,7 +152,7 @@ internal object Diagnostics {
                 )
                 panel.close()
                 showReport(activity, steps, verdict, onUpload, quickMode = false)
-                collectForensics(activity, root.suOk) // 静默后台取证，只写日志不上屏
+                collectForensics(activity, root.suOk)
             } catch (error: Throwable) {
                 LiteLog.log("diag", "诊断异常: ${error.javaClass.simpleName} ${error.message}")
                 panel.close()
@@ -195,10 +166,8 @@ internal object Diagnostics {
         }.start()
     }
 
-    // ---------- 检测项 ----------
-
     private fun detectDevice(context: Context): String {
-        // vc60（用户要求）：报告展示当前设备实际分辨率（真实像素，含系统缩放后的显示值）。
+
         val metrics = context.resources.displayMetrics
         return "Android ${apiToRelease(Build.VERSION.SDK_INT)}（API ${Build.VERSION.SDK_INT}）" +
             "\n　型号：${Build.MODEL.trim()}" +
@@ -224,7 +193,6 @@ internal object Diagnostics {
         return RootResult(suOk, summary)
     }
 
-    /** root 可用时顺带开启网络 ADB（5555），便于 PC 远程排查。 */
     private fun detectAdb(activity: Activity, suOk: Boolean): String {
         val port = exec("getprop service.adb.tcp.port").trim()
         val already = port == "5555"
@@ -253,7 +221,7 @@ internal object Diagnostics {
             return BtResult(false, false, "❌ 蓝牙未开启（无线 CarPlay 需要蓝牙建立控制通道，请开启后复测）")
         }
         val stackOk = adapter.state != BluetoothAdapter.STATE_OFF
-        // A2DP sink 角色探测：异步 getProfileProxy，栈残缺的 ROM 回调可能永不来 → 5 秒超时判不可用。
+
         var sinkOk = false
         var proxy: BluetoothProfile? = null
         val latch = CountDownLatch(1)
@@ -282,7 +250,6 @@ internal object Diagnostics {
         val hotspotUsable: Boolean, val mutexHint: String?, val summary: String, val wifiSummary: String,
     )
 
-    /** Wi-Fi / 热点只读（快检档，不实测）。 */
     private fun detectNetworkReadOnly(activity: Activity): NetReadResult {
         val wm = wifiManager(activity)
             ?: return NetReadResult(false, null, "❌ 系统无 Wi-Fi 服务", "❌ 系统无 Wi-Fi 服务")
@@ -302,7 +269,6 @@ internal object Diagnostics {
 
     private class HotspotResult(val usable: Boolean, val mutexHint: String?, val summary: String)
 
-    /** 热点实测（复测档）：关 Wi-Fi → 开热点 → 轮询 15s → 恢复原状。 */
     private fun detectHotspotMeasured(activity: Activity): HotspotResult {
         val wm = wifiManager(activity)
             ?: return HotspotResult(false, null, "❌ 系统无 Wi-Fi 服务")
@@ -314,7 +280,7 @@ internal object Diagnostics {
             Thread.sleep(1500)
             val apOk = setWifiApEnabled(wm, true)
             if (apOk) {
-                // 15 秒轮询，ENABLED 即成功。
+
                 var waited = 0
                 while (waited < 15) {
                     if (wifiApState(wm) == AP_STATE_ENABLED) break
@@ -340,7 +306,6 @@ internal object Diagnostics {
 
     private class UsbResult(val ncmResident: Boolean, val summary: String)
 
-    /** USB 静态：host 控制器 + cdc_ncm 驱动常驻检测（零副作用）。 */
     private fun detectUsbStatic(): UsbResult {
         val ncmResident = File("/sys/bus/usb/drivers/cdc_ncm").isDirectory
         val hostCtl = runCatching {
@@ -357,7 +322,6 @@ internal object Diagnostics {
         return UsbResult(ncmResident, summary)
     }
 
-    /** USB 动态：iPhone 插入时扫描 /dev/bus/usb 节点持有者（需 root 才有结果）。 */
     private fun detectUsbDynamic(suOk: Boolean): String {
         val fdScanCmd =
             "for p in /proc/[0-9]*/fd; do " +
@@ -374,8 +338,6 @@ internal object Diagnostics {
             else -> "发现持有进程：${lines.take(3).joinToString("；") { it.substringAfter('|', "?") }}"
         }
     }
-
-    // ---------- 规则矩阵 ----------
 
     private fun buildVerdict(
         hotspotUsable: Boolean, btUsable: Boolean, btSink: Boolean,
@@ -420,9 +382,6 @@ internal object Diagnostics {
         append("\n（复测入口：设置 → 系统诊断）")
     }
 
-    // ---------- UI ----------
-
-    /** 逐项检测过程弹窗：文本区逐项更新 + 人工步骤按钮行。 */
     private class ProgressPanel(activity: Activity) {
         private val dialog: AppDialog
         private val text = TextView(activity)
@@ -441,9 +400,7 @@ internal object Diagnostics {
             buttonsRow.visibility = android.view.View.GONE
             val column = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
-                // vc58 修复（8815 实测）：ScrollView 不限高会把按钮行挤出弹窗可视区
-                //（横屏 540px 高度下「下一步/跳过」不可见）——weight=1 让文本区占剩余空间，
-                // 按钮行恒定钉在弹窗底部。
+
                 addView(
                     ScrollView(activity).apply { addView(text) },
                     LinearLayout.LayoutParams(
@@ -467,7 +424,6 @@ internal object Diagnostics {
             ui.post { ui.text = body.toString() }
         }
 
-        /** 人工步骤：显示按钮（下一步=true / 跳过=false），阻塞等用户选择，不计时。 */
         fun ask(title: String, message: String): Boolean {
             val uiText = text
             val row = buttonsRow
@@ -490,7 +446,6 @@ internal object Diagnostics {
         }
     }
 
-    /** 过程窗内的人工步骤便捷调用。 */
     private fun askManual(panel: ProgressPanel, title: String, message: String): Boolean =
         panel.ask(title, message)
 
@@ -522,24 +477,18 @@ internal object Diagnostics {
             if (onUpload != null) {
                 builder.setNeutralButton("上传诊断日志") { _, _ -> onUpload() }
             }
-            // vc161：弹窗改为应用内覆盖层 AppDialog，不再需要宽度收敛。
+
             builder.show()
         }
     }
 
-    // ---------- 后台取证（只写日志不上屏） ----------
-
-    /** 原始系统取证采集（1.0.29 起）：蓝牙栈属性/进程/USB 拓扑/su 指纹/网络 ADB 直试。 */
     private fun collectForensics(activity: Activity, suOk: Boolean) {
         fun log(line: String) = LiteLog.log("diag", line)
         try {
             log("=== 诊断取证开始 device=${Build.MODEL} api=${Build.VERSION.SDK_INT} ===")
             val adapter = runCatching { BluetoothAdapter.getDefaultAdapter() }.getOrNull()
             if (adapter != null) runCatching {
-                // vc246（USB-246-08）：诊断只读 scanMode，不再反射 setScanMode。
-                // 如实口径：本机 framework 蓝牙栈未编入内核（内核 config 无任何 CONFIG_BT*），
-                // t3-p1 只是设备型号名，适配器名下没有 HCI —— 不存在「可被发现」状态；
-                // PIN 由车机内置的杰理模块触发，与本 App / 外置 dongle 无关。
+
                 log("bt: state=${adapter.state} enabled=${adapter.isEnabled} " +
                     "address=${adapter.address} name=${adapter.name} scanMode=${adapter.scanMode}")
             }
@@ -555,7 +504,7 @@ internal object Diagnostics {
                 .forEach { log("ps: ${it.trim()}") }
             exec("service list | grep -iE 'blue|bt'").lines().filter { it.isNotBlank() }.take(6)
                 .forEach { log("svc: ${it.trim()}") }
-            // USB 接口驱动绑定 + 拓扑 + 网络接口 + 全量进程
+
             runCatching {
                 File("/sys/bus/usb/devices").listFiles()?.sortedBy { it.name }?.forEach { dev ->
                     val uevent = runCatching { dev.resolve("uevent").readText().trim() }.getOrDefault("")
@@ -572,7 +521,7 @@ internal object Diagnostics {
             }
             exec("cat /proc/net/dev").lines().take(20).forEach { log("net-dev: ${it.trim()}") }
             exec("ps").lines().filter { it.isNotBlank() }.take(200).forEach { log("ps-all: ${it.trim()}") }
-            // root 属性探测 + su 指纹/内嵌字符串 + 全量 base64（PC 端逆向白名单）
+
             listOf("persist.sys.root_access", "ro.sys.root_access", "persist.adb.tcp.port", "service.adb.tcp.port")
                 .forEach { log("root: prop $it=${exec("getprop $it").trim()}") }
             val suBin = listOf("/system/bin/su", "/system/xbin/su", "/sbin/su", "/su/bin/su")
@@ -617,14 +566,13 @@ internal object Diagnostics {
                     }
                 }
             }
-            // 无 root 也直试 setprop（testkey 系统签名 ROM 可成功）
+
             val enable = exec(
                 "setprop persist.adb.tcp.port 5555; setprop service.adb.tcp.port 5555; " +
                     "stop adbd; start adbd; sleep 1; getprop service.adb.tcp.port",
             ).trim()
             log("root: 直试 setprop 开网络 ADB port=[$enable]${if (enable.contains("5555")) "（成功）" else "（无权限，属正常 uid）"}")
-            // FE-6（ECARX）NCM 楔死取证：root 下抓内核环形缓冲尾部，定位 USB host
-            // 控制器端点报错（chipidea/dwc3 halt 类）；无 root 时输出为空属正常。
+
             runCatching {
                 val dmesg = exec("su -c 'dmesg | tail -n 400'").trim()
                 if (dmesg.isNotEmpty()) {
@@ -641,8 +589,6 @@ internal object Diagnostics {
         }
     }
 
-    // ---------- 工具 ----------
-
     private fun markReported(activity: Activity) {
         activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_REPORTED, true).apply()
@@ -653,8 +599,6 @@ internal object Diagnostics {
             activity.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         }.getOrNull()
 
-    // 热点 API（getWifiApState/setWifiApEnabled/getWifiApConfiguration）在新 SDK stubs 已隐藏，
-    // 目标车机（API 16-23）运行时仍可用，统一反射调用，ROM 缺失时返回默认值。
     private fun wifiApState(wm: WifiManager): Int =
         (runCatching { wm.javaClass.getMethod("getWifiApState").invoke(wm) }.getOrNull() as? Int) ?: 0
 
@@ -666,7 +610,7 @@ internal object Diagnostics {
 
     private fun wifiApSsid(wm: WifiManager): String? = runCatching {
         val config = wm.javaClass.getMethod("getWifiApConfiguration").invoke(wm) ?: return@runCatching null
-        // ssid 字段同样走反射，规避新 SDK stubs 的可见性差异。
+
         val ssid = config.javaClass.getField("ssid").get(config) as? String
         ssid?.removeSurrounding("\"")
     }.getOrNull()
@@ -688,9 +632,6 @@ internal object Diagnostics {
     private fun toast(context: Context, msg: String) =
         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
 
-    /** sh -c 执行（支持管道），失败返回空串。
-     *  vc94：原 readText+waitFor 无超时——命令挂起（su 弹框/设备僵死）会永久卡住调用线程；
-     *  pump 线程收流 + 轮询 exitValue（waitFor(timeout) 需 API24+），8s 无果 destroy 返回已读输出。 */
     private fun exec(command: String): String = runCatching {
         val process = ProcessBuilder("sh", "-c", command).redirectErrorStream(true).start()
         val out = StringBuilder()

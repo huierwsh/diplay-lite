@@ -22,28 +22,6 @@ import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 
-/**
- * vc240：运行日志上传（含 dongle 链路）——四段式统一上传件。
- *
- * 文件结构（用户拍板 vc240-upload-merge；vc254 扩为多会话）：
- * ① 头区：元信息 + 会话清单 + 采集范围说明；
- * ② 每份会话三段：骨架区（上限 160KB，含 -old.txt，old 在前）/
- *    滚动区（**该会话自身**最后 20 分钟，整段丢弃 `TRACE airplay`，`bulk read fail` 仅首尾取样+计数）/
- *    尾区（**该会话自身**最后 30 秒 + 收尾锚点 + 裁剪说明）。
- *
- * vc254：闪退现场往往落在上一个进程的日志文件里（重启后 currentFile 已换新），因此默认打包
- * 最近 3 个进程会话（当前 + 上一次 + 再上一次）。每个会话的滚动/尾窗口以**该文件最后一条
- * 日志行的时刻**为锚点，不再用"当前时间"——否则旧会话会得到空窗口。
- * 崩溃/异常会话的尾区优先占该会话配额的 1/2（栈与最终状态都在末尾）。
- *
- * 体积上限 768KB；裁剪优先级：TRACE → bulk 噪声 → 非关键杂项 → 周期 stats 只留最近 2 分钟
- * → 骨架明细。骨架超 160KB 时按 gen 裁剪，但**每个出现过的 gen 至少保留一条关键锚点行**
- * （vc242 修 vc241 缺陷：旧策略「保首个 gen + 最近 3 个 gen」会让中间 gen 整段消失），
- * 每个 gen 内优先省略 HCI init 明细并落一行计数说明；每次裁剪都在文件里留明确的省略说明。
- *
- * 失败兜底：四段式组装异常/为空时回落到 [DongleLogUploader]（skeleton 模式，文件名与头部
- * 字段格式保持 `dongle-*.txt` 兼容，`ANCHOR` 前缀不变）。
- */
 object RuntimeLogUploader {
     private const val MAX_BYTES = 768 * 1024
     private const val SKELETON_CAP_BYTES = 160 * 1024
@@ -53,17 +31,13 @@ object RuntimeLogUploader {
     private const val STATS_RECENT_MILLIS = 2 * 60_000L
     private const val TIMEOUT_MILLIS = 60_000L
     private const val RESERVE_BYTES = 2048
-    /** vc254：默认打包最近 3 个进程会话。 */
+
     private const val SESSION_LIMIT = 3
-    /** 每个会话块自身的标题行（会话名/时段/体积/判决/版本）。 */
+
     private const val BLOCK_TITLE_RESERVE = 512
-    /**
-     * vc255：flush 后到取快照边界之间的短暂兜底（300ms）。
-     * 只覆盖「其它线程刚写完、还没进文件」的极小窗口；在 worker 线程执行，不阻塞 UI。
-     */
+
     private const val SNAPSHOT_SETTLE_MILLIS = 300L
 
-    /** 骨架裁剪时给统计行/每段省略标记预留的字节。 */
     private const val SKELETON_NOTE_RESERVE = 2048
 
     private const val TRACE_MARK = "TRACE airplay"
@@ -78,52 +52,41 @@ object RuntimeLogUploader {
     private val GEN_REGEX = Regex("gen=(\\d+)")
     private val TAG_REGEX = Regex("\\[([a-z]+)\\]")
 
-    /** 骨架关键词：dongle 链路 / 配对 / 锚点 / 总闸。`bulk read fail` 在判定前先排除。 */
     private val SKELETON_KEYWORDS = arrayOf(
         "usbbt", "dongle", "host:", "standby", "inquiry", "pair", "hci", "外置蓝牙",
         "scan=", "gate-off", "gate-on", "link-ready", "connect-begin", "handoff",
         "session_active", "acl",
     )
 
-    /**
-     * 骨架关键锚点行（小写匹配）：任何裁剪下每个 gen 至少保留一条，
-     * 保证「某个 gen 存在过」始终可查。配对事件只收中文/显式 pair 事件，
-     * 避免把 HCI init 的 `WriteSimplePairingMode` 也算成锚点。
-     */
     private val SKELETON_KEY_MARKS = arrayOf(
         "anchor ", "session_active", "scan mode ->", "gate-off", "gate-on",
         "acl 链路建立", "pair-begin", "pair-done", "配对",
     )
 
-    /** 骨架里优先省略的 HCI 初始化明细。 */
     private val SKELETON_HCI_MARKS = arrayOf(
         "hci cmd", "writeelapsedms", "init sequence", "enqueue first command",
         "host: start entered",
     )
 
-    /** 非关键杂项 tag：滚动区超预算时优先省略（[ui]/[media]/[log]/配对与锚点不在此列）。 */
     private val MISC_TAGS = setOf("statusbar", "cluster", "app", "service", "usbfx", "pcap", "vpn")
 
-    /** 本地已备好的上传件。 */
     class Prepared(
         val file: File,
         val fileName: String,
         val lineCount: Int,
         val sizeBytes: Long,
-        /** vc254：包内会话份数（1 = 单会话，与旧行为一致）。 */
+
         val sessions: Int = 1,
-        /** vc254：上一会话判决（crash/clean/abnormal/none），供界面提示复用。 */
+
         val verdict: String? = null,
     )
 
-    /** 上传结果：ok=true 时 remoteName=仓库内真实文件名（409 冲突可能加 -1 后缀）。 */
     class Result(val ok: Boolean, val remoteName: String?, val error: String?)
 
     internal class Entry(val line: String, val tod: Long?)
 
     private class GenGroup(val gen: Int?, val lines: ArrayList<String>)
 
-    /** bulk read fail 取样：前 2 行 + 后 2 行 + 总计数。 */
     private class Noise {
         private val head = ArrayList<String>(2)
         private val tail = ArrayDeque<String>()
@@ -140,13 +103,6 @@ object RuntimeLogUploader {
         fun samples(): List<String> = (head + tail).distinct()
     }
 
-    /**
-     * 组装四段式上传件；异常或为空时回落 [DongleLogUploader] 的 skeleton 模式。
-     *
-     * vc255：读取发生在组包阶段，所以落盘必须在这里、而不是只在上传返回时——否则
-     * 末尾几行仍在 8 条批量缓冲里，上传件永远缺最后一段；300ms 兜底后再取快照边界。
-     * 本方法在 worker 线程调用（见 SettingsPage.uploadLogToGitee）。
-     */
     fun prepare(context: Context): Prepared? {
         LiteLog.flushNow()
         try {
@@ -176,28 +132,22 @@ object RuntimeLogUploader {
         )
     }
 
-    // ---------- 组装 ----------
-
     private fun buildBundle(context: Context): Prepared? {
         val current = LiteLog.currentFile() ?: return null
         val directory = current.parentFile ?: return null
 
-        // vc254：最近 3 个进程会话（新 → 旧）。目录枚举失败时退回单会话，保持旧行为。
         val sessions = LiteLog.recentSessions(SESSION_LIMIT).ifEmpty {
             listOfNotNull(singleSession(current))
         }
         if (sessions.isEmpty()) return null
 
-        // vc255：组包这一刻为每个文件取一次长度，之后所有读取都只到该位置——
-        // 上传过程中继续追加的日志不会混进本次上传件，也不会读到正在写的半行。
-        // 多会话共用一个快照时刻：各会话的 current/-old 各自记边界，互不影响。
         val boundaries = HashMap<File, Long>(sessions.size * 2)
         for (session in sessions) {
             for (file in session.files) boundaries[file] = file.length()
         }
 
         val previousVerdict = LiteLog.previousVerdict()
-        // 只有"紧邻当前进程的那一份"有启动判决；更早的会话判别不了（标"未知"）。
+
         val verdictIndex = sessions.indexOfFirst { it.current != current }
         val scans = ArrayList<SessionScan>(sessions.size)
         for (index in sessions.indices) {
@@ -215,7 +165,7 @@ object RuntimeLogUploader {
         val headerText = buildHeader(context, scans, stamp, deviceCode)
         val headerBytes = sectionBytes(headerText)
         val budget = (MAX_BYTES - headerBytes - RESERVE_BYTES).coerceAtLeast(64 * 1024)
-        // 每会话配额均分：3 份 ≈255KB、2 份 ≈382KB、1 份 ≈765KB（与旧的单会话上限接近）。
+
         val share = budget / scans.size
 
         var skeletonLines = 0
@@ -255,7 +205,6 @@ object RuntimeLogUploader {
         )
     }
 
-    /** 目录枚举不可用时的单会话兜底（current + 其 -old）。 */
     private fun singleSession(current: File): LiteLog.Session? {
         if (!current.isFile || current.length() == 0L) return null
         val old = File(current.parentFile, current.nameWithoutExtension + "-old.txt")
@@ -265,7 +214,6 @@ object RuntimeLogUploader {
         return LiteLog.Session(current.name, files)
     }
 
-    /** vc254：一个会话的扫描结果（骨架/窗口/噪声 + 元信息）。 */
     private class SessionScan(
         val session: LiteLog.Session,
         val verdict: String?,
@@ -286,10 +234,6 @@ object RuntimeLogUploader {
         val tailLines: Int,
     )
 
-    /**
-     * vc254：扫描单个会话（old 在前、本体在后）。
-     * 滚动/尾窗口以**该文件最后一条日志行的时刻**为锚点——旧会话跨天、跨重启同样成立。
-     */
     private fun scanSession(
         session: LiteLog.Session,
         verdict: String?,
@@ -354,7 +298,6 @@ object RuntimeLogUploader {
         )
     }
 
-    /** 会话时间锚点 = 该会话最后一条能解析出时刻的日志行（先本体、后 old；只到快照边界）。 */
     private fun findAnchorTod(session: LiteLog.Session, boundaries: Map<File, Long>): Long {
         val files = session.files
         for (index in files.indices.reversed()) {
@@ -369,12 +312,6 @@ object RuntimeLogUploader {
         return todOfNow()
     }
 
-    /**
-     * vc255：按快照边界逐行读取（只读 [boundary] 之前的字节，流式不整文件载入）。
-     *
-     * 边界恰好落在半行上时丢弃最后一个不完整行：flush 之后仍可能有其它线程的写入
-     * 把缓冲区整块刷出，块尾可能切在行中间——读取侧不能把半行当成一条日志。
-     */
     private fun readLinesUpTo(file: File, boundary: Long, action: (String) -> Unit) {
         val length = minOf(boundary, runCatching { file.length() }.getOrDefault(0L))
         if (length <= 0L) return
@@ -398,7 +335,6 @@ object RuntimeLogUploader {
         }
     }
 
-    /** 只放行前 [limit] 字节的输入流包装（超出部分视为文件结束）。 */
     private class BoundedInputStream(
         private val inner: InputStream,
         private var remaining: Long,
@@ -421,14 +357,13 @@ object RuntimeLogUploader {
         override fun close() = inner.close()
     }
 
-    /** 单个会话块：标题 + 骨架 / 滚动 / 尾 三段。 */
     private fun buildSessionBlock(scan: SessionScan, shareBytes: Int): BlockResult {
         val tailStart = scan.anchorTod - TAIL_WINDOW_MILLIS
         val crashed = scan.verdict == "crash" || scan.verdict == "abnormal"
         val title = buildSessionTitle(scan)
         val usable = (shareBytes - sectionBytes(title) - BLOCK_TITLE_RESERVE).coerceAtLeast(2048)
         val skeletonCap = minOf(SKELETON_CAP_BYTES, usable / 3)
-        // 崩溃/异常会话：尾区优先占 1/2（栈与最终状态在末尾），其余 1/3。
+
         val tailCap = minOf(TAIL_CAP_BYTES, usable * (if (crashed) 3 else 2) / 6)
             .coerceAtLeast(1024)
         val skeletonFit = fitSkeleton(scan.skeleton, skeletonCap)
@@ -479,11 +414,6 @@ object RuntimeLogUploader {
         return false
     }
 
-    /**
-     * 骨架区：不超 160KB 时原样保留；超限时按 gen 分组裁剪，但**每个出现过的 gen 至少保留
-     * 一条关键锚点行**（vc242）。每个 gen 内优先省略 HCI init 明细，保留头尾若干行，
-     * 每段落一行省略计数；顶部落总体统计（保留 gen 数、每段行数、省略行数、抽样规则）。
-     */
     internal fun fitSkeleton(entries: List<Entry>, cap: Int): Pair<String, Int> {
         if (entries.isEmpty()) return "（无 dongle/链路骨架行）\n" to 0
         val groups = groupByGen(entries)
@@ -495,7 +425,6 @@ object RuntimeLogUploader {
             return text to entries.size
         }
 
-        // 关键锚点行必须保留；某段完全没有关键行时用该段首行代表，保证 gen 存在过可查。
         val keySets = groups.map { group ->
             group.lines.indices.filter { isKeyAnchorLine(group.lines[it]) }.toMutableSet()
         }
@@ -508,7 +437,7 @@ object RuntimeLogUploader {
         var keep = buildKeep(groups, keySets, contextBudget)
         var text = renderSkeleton(groups, keep, entries.size, fullBytes)
         if (sectionBytes(text) > cap) {
-            // 极端兜底：关键锚点行本身超额 → 每段只留首条锚点，仍保证 gen 连续可查。
+
             val minimal = keySets.map { set ->
                 if (set.isEmpty()) mutableSetOf() else mutableSetOf(set.minOrNull()!!)
             }
@@ -519,7 +448,6 @@ object RuntimeLogUploader {
         return text to kept
     }
 
-    /** 按行内 `gen=` 分组；无 gen 的前导行单独成段（gen=null）。 */
     private fun groupByGen(entries: List<Entry>): List<GenGroup> {
         val groups = ArrayList<GenGroup>()
         var current: GenGroup? = null
@@ -538,7 +466,6 @@ object RuntimeLogUploader {
         return groups
     }
 
-    /** 关键锚点：ANCHOR / SESSION_ACTIVE / scan mode -> / gate-off|on / ACL 建立 / 配对事件。 */
     private fun isKeyAnchorLine(line: String): Boolean {
         val lower = line.lowercase(Locale.US)
         for (mark in SKELETON_KEY_MARKS) {
@@ -556,7 +483,6 @@ object RuntimeLogUploader {
         return false
     }
 
-    /** 在必须保留的锚点之外，按段均分预算补头尾上下文行。 */
     private fun buildKeep(
         groups: List<GenGroup>,
         must: List<Set<Int>>,
@@ -595,7 +521,6 @@ object RuntimeLogUploader {
         return keep
     }
 
-    /** 渲染骨架区：顶部统计行 + 每段保留行 + 每段省略计数。 */
     private fun renderSkeleton(
         groups: List<GenGroup>,
         keep: List<BooleanArray>,
@@ -618,7 +543,7 @@ object RuntimeLogUploader {
             }
         }
         val gens = groups.mapNotNull { it.gen }.distinct()
-        // vc250-11：骨架标签带 session=<进程短 id>，与 ANCHOR 行/结构化 summary 绝对对齐。
+
         val sessionId = runCatching { AnchorLog.sessionId() }.getOrDefault("?")
         val stats = buildString {
             append("（骨架区：session=$sessionId 完整 $totalLines 行 / ${kbText(totalBytes)} 超 160KB 上限；")
@@ -660,7 +585,6 @@ object RuntimeLogUploader {
         return stats + body
     }
 
-    /** 关键锚点行 + 上下文行合计字节。 */
     private fun bytesOfIndices(groups: List<GenGroup>, sets: List<Set<Int>>): Int {
         var total = 0
         groups.indices.forEach { i -> sets[i].forEach { total += lineBytes(groups[i].lines[it]) } }
@@ -670,7 +594,6 @@ object RuntimeLogUploader {
     private fun kbText(bytes: Int): String =
         String.format(Locale.US, "%.1fKB", bytes / 1024.0)
 
-    /** 滚动区：已过滤 TRACE/bulk；超预算按 非关键杂项 → 周期 stats(2min) → 硬裁 依次省略。 */
     private fun fitRolling(
         entries: List<Entry>,
         budget: Int,
@@ -732,7 +655,6 @@ object RuntimeLogUploader {
         return text to lines.size
     }
 
-    /** 尾区：最后 30 秒 + 收尾锚点；超 96KB 从最早处裁并留说明。 */
     private fun fitTail(
         entries: List<Entry>,
         anchors: List<Entry>,
@@ -772,8 +694,6 @@ object RuntimeLogUploader {
         return text to (lines.size + anchorLines.size)
     }
 
-    // ---------- 头区 / 文件名 ----------
-
     private fun buildHeader(
         context: Context,
         scans: List<SessionScan>,
@@ -782,8 +702,7 @@ object RuntimeLogUploader {
     ): String = buildString {
         append("运行日志（含 dongle 链路）— 最近 ").append(scans.size).append(" 份会话\n\n")
         append("设备：").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append('\n')
-        // vc325：设备码 = ROM 指纹 + 8 位安装实例码（已去蓝牙 MAC）；上传脱敏只放行这一处
-        // 「设备码」行（见 LogUploadPrivacy.DEVICE_CODE_MARK，三代格式通吃）。
+
         append("设备码：").append(deviceCode).append('\n')
         val metrics = Resources.getSystem().displayMetrics
         append("分辨率：").append(metrics.widthPixels).append('x').append(metrics.heightPixels)
@@ -823,9 +742,9 @@ object RuntimeLogUploader {
     ): String {
         val systemVersion = "Android${Build.VERSION.RELEASE}-api${Build.VERSION.SDK_INT}"
         val safeModel = Build.MODEL.trim().replace(Regex("[^0-9A-Za-z._-]"), "-")
-        // vc254：多会话批次标记 -s3（含 3 份会话）；单会话保持旧命名，便于历史检索不割裂。
+
         val batch = if (sessions > 1) "-s$sessions" else ""
-        // 设备码紧跟时间戳：仓库里同一秒上传的多台机器也能一眼区分归属。
+
         return "diplay-$stamp-$deviceCode-$systemVersion-v${versionName(context)}-$safeModel$batch.txt"
             .replace(Regex("[\\s]+"), "")
     }
@@ -835,8 +754,6 @@ object RuntimeLogUploader {
     } catch (_: Exception) {
         "unknown"
     }
-
-    // ---------- 工具 ----------
 
     private fun isMiscTag(line: String): Boolean {
         val tag = TAG_REGEX.find(line)?.groupValues?.get(1)?.lowercase(Locale.US) ?: return false
@@ -849,13 +766,11 @@ object RuntimeLogUploader {
             lower.contains("microphone gain window")
     }
 
-    /** 解析 `MM-dd HH:mm:ss.SSS` → 当日毫秒（跨零点按锚点 ±12h 归一）。 */
     private fun parseTod(line: String, anchorTod: Long): Long? {
         val tod = rawTod(line) ?: return null
         return if (tod > anchorTod + 12 * 3_600_000L) tod - 24 * 3_600_000L else tod
     }
 
-    /** 不做跨零点归一的当日毫秒（用于确定会话锚点）。 */
     private fun rawTod(line: String): Long? {
         val m = TIME_REGEX.find(line) ?: return null
         val hour = m.groupValues[3].toIntOrNull() ?: return null
@@ -918,15 +833,6 @@ object RuntimeLogUploader {
 
     private fun sectionBytes(text: String): Int = text.toByteArray(Charsets.UTF_8).size
 
-    // ---------- 上传（60s 总超时，409 同名加 -1 重试一次） ----------
-
-    /**
-     * vc255：上传流程收口必落盘。
-     *
-     * 现场反馈：上传本身成功，但「运行日志上传件已生成 / 运行日志上传成功」两行停在
-     * LiteLog 的 8 条批量缓冲里没写盘，日志恰好断在上传动作之前，无法取证。
-     * 这里只在流程结束时（成功/失败/提前返回）补一次 flush，不改 LiteLog 的常规节流。
-     */
     fun upload(prepared: Prepared): Result {
         try {
             return uploadInternal(prepared)
@@ -1039,7 +945,6 @@ object RuntimeLogUploader {
         }
     }
 
-    /** Android 4.x（API16-20）默认不启用 TLSv1.2，Gitee 需要：显式换 SSLContext 兜底。 */
     private fun enableTls12ForPreLollipop(connection: HttpURLConnection) {
         if (Build.VERSION.SDK_INT > 20 || connection !is HttpsURLConnection) return
         try {

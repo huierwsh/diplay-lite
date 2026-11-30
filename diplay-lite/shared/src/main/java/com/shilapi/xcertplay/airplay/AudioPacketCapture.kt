@@ -8,25 +8,6 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Diagnostic capture for the encrypted UDP datagrams and decrypted RTP packets of one audio
- * stream. The caller must opt in by supplying a capture directory.
- *
- * File format:
- *   bytes 0..7: "XCAUDIO1"
- *   int32 version
- *   int32 stream type
- *   int64 wall-clock start time (milliseconds)
- *   repeated records:
- *     int32 wire length
- *     int32 decrypted RTP length, or -1 when authentication failed
- *     int32 RTP sample position, or -1 when unavailable
- *     int64 monotonic timestamp (nanoseconds)
- *     int32 UTF-8 error length
- *     wire bytes
- *     decrypted RTP bytes when length >= 0
- *     UTF-8 error bytes
- */
 class AudioPacketCapture(
     directory: File,
     private val streamType: Int,

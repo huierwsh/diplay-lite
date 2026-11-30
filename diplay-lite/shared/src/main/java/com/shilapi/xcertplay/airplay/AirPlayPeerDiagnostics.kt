@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/** Only product/version tokens, never the phone's name, addresses or pairing identifiers. */
 object AirPlayPeerDiagnostics {
     private val modelToken = Regex("(?:iPhone|iPad|iPod)[0-9]{1,3},[0-9]{1,3}")
     private val versionToken = Regex("[0-9][0-9A-Za-z._-]{0,39}")

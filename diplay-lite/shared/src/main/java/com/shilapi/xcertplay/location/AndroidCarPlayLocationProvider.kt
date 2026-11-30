@@ -14,11 +14,6 @@ import com.shilapi.xcertplay.transport.Iap2LocationProvider
 import com.shilapi.xcertplay.transport.NmeaLocationEncoder
 import java.util.concurrent.ConcurrentHashMap
 
-/**
- * Foreground Android location source for iAP2 LocationInformation.
- *
- * The freshest usable fix from GPS, fused, or network location is sent.
- */
 class AndroidCarPlayLocationProvider(
     context: Context,
     private val preferredLocationAgeMillis: Long = DEFAULT_PREFERRED_LOCATION_AGE_MILLIS,
@@ -105,7 +100,7 @@ class AndroidCarPlayLocationProvider(
         try {
             locationManager.removeUpdates(listener)
         } catch (_: Exception) {
-            // Already unregistered.
+
         }
     }
 

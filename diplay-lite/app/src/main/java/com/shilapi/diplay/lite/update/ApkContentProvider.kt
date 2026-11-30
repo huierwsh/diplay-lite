@@ -9,12 +9,6 @@ import android.os.ParcelFileDescriptor
 import java.io.File
 import java.io.FileNotFoundException
 
-/**
- * vc248（FEAT-247-01 §7.2）：最小自定义 ContentProvider —— API24+ 安装走 content://。
- *
- * 零 AndroidX 约束下不引入 FileProvider；这里只开放 [UpdateConfig.updateDir] 下的**直接子文件**，
- * 防目录穿越；`exported=false` + `grantUriPermissions=true`，安装器按一次性读权限打开。
- */
 class ApkContentProvider : ContentProvider() {
     override fun onCreate(): Boolean = true
 
@@ -54,7 +48,6 @@ class ApkContentProvider : ContentProvider() {
     companion object {
         private const val MIME_APK = "application/vnd.android.package-archive"
 
-        /** authority 与 Manifest 的 `${applicationId}.update` 保持一致。 */
         fun uriFor(context: Context, file: File): Uri =
             Uri.parse("content://${context.packageName}.update/${file.name}")
     }

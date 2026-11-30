@@ -3,7 +3,6 @@ package com.shilapi.xcertplay.media
 import android.view.MotionEvent
 import com.shilapi.xcertplay.airplay.AirPlayContact
 
-/** Converts Android MotionEvents into normalized CarPlay touch contacts. */
 object CarPlayTouchMapper {
     private const val MAX_CONTACTS = 2
 

@@ -3,12 +3,6 @@ package com.shilapi.xcertplay.media
 import java.util.ArrayDeque
 import java.util.concurrent.CopyOnWriteArrayList
 
-/**
- * Per-second bandwidth & jitter probe. The A/V decoders feed raw byte counters and jitter metrics
- * in from background threads; the on-screen overlay ticks() once a second to flush a normalized
- * sample to subscribers (curve + the exported diplay.log "BW …" line). Pure Kotlin so it can live
- * in the shared module with the decoders.
- */
 object BandwidthMonitor {
 
     data class Sample(
@@ -27,16 +21,9 @@ object BandwidthMonitor {
             .format(rx, shown, videoMaxGapMs, audioMaxGapMs, videoRecoveries, audioUnderruns, audioRebuffers)
     }
 
-    /** Persist the per-second line; set by the host activity to append into diplay.log. */
     @Volatile
     var onBwSample: ((String) -> Unit)? = null
 
-    /**
-     * Process-local switch armed by tapping the home-screen logo five times. Unlike the persisted
-     * "调试日志" preference, it resets whenever the process is killed (cold start), so it must be
-     * re-armed with five taps after each relaunch. The host activity ORs this in when deciding
-     * whether to show the bandwidth panel / write BW logs.
-     */
     @Volatile
     var overlayRequested = false
 
@@ -79,10 +66,6 @@ object BandwidthMonitor {
 
     fun snapshots(): List<Sample> = synchronized(lock) { history.toList() }
 
-    /**
-     * Called once a second by the UI overlay. Flushes the accumulated byte/jitter counters into a
-     * normalized per-second sample, fans it out to listeners, and persists a "BW …" line.
-     */
     fun tick(): Sample? {
         val sample = synchronized(lock) {
             val now = System.nanoTime()

@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.hud
 
-/** Navigation records traced from the installed IVI HAL; no arbitrary feature input. */
 object BydStandalonePackets {
     const val MAX_DISTANCE_METERS = 16777214
     fun start(): String = "43,E0,00,3A,01,02"
@@ -11,10 +10,7 @@ object BydStandalonePackets {
         return (record(0x43F01018, distanceMeters) + record(0x43F01010, turn) +
             record(0x43F01030, turn)).toHex() + (road?.let { "," + streetName(it) } ?: "")
     }
-    /** Exact non-RCS encodeReqSplitString format from the inspected IVI HAL.
-     * The HAL caps this feature at 96 bytes. Each record carries seven content bytes,
-     * a sequence byte, and the original feature incremented by 0x1000.
-     */
+
     fun streetName(road: String): String {
         val text = buildString {
             var index = 0
@@ -32,7 +28,7 @@ object BydStandalonePackets {
                     else -> append(char)
                 }
             }
-        }.trim().ifEmpty { " " } // setString rejects zero bytes; a space replaces stale text.
+        }.trim().ifEmpty { " " }
         val bytes = text.toByteArray(Charsets.UTF_16LE)
         val contentSize = bytes.size + 2
         val content = ByteArray(((contentSize + 6) / 7) * 7) { 0xFF.toByte() }

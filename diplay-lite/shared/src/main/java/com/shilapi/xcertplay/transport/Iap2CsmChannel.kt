@@ -7,14 +7,6 @@ import java.io.IOException
 import java.util.ArrayDeque
 import kotlin.math.min
 
-/**
- * Blocking CSM facade over one owned [Iap2LinkChannel].
- *
- * It keeps CSM framing separate from typed control messages.  Sending waits for a completed iAP2
- * negotiation so every complete CSM frame can be split to the peer's advertised session-10 limit.
- * One receiver owns the stateful framer; concurrent senders are serialized so their split frames
- * cannot interleave.  Closing this channel closes its link and the link's owned byte stream.
- */
 class Iap2CsmChannel private constructor(
     private val link: Iap2LinkChannel,
 ) : Closeable {
@@ -27,16 +19,13 @@ class Iap2CsmChannel private constructor(
     private var closed = false
     private var terminalFailure: Throwable? = null
 
-    /** True once this channel is closed or has recorded a terminal transport failure. */
     val isClosed: Boolean
         get() = synchronized(stateLock) {
             closed || terminalFailure != null
         }
 
-    /** M6k6：底层链路事件环形记录快照（死亡诊断用）。 */
     fun recentLinkTrace(): List<String> = link.recentLinkTrace()
 
-    /** Waits for the underlying link to negotiate a writable session 10. */
     fun awaitReady(timeoutMillis: Long): Boolean {
         requireTimeout(timeoutMillis)
         try {
@@ -56,13 +45,6 @@ class Iap2CsmChannel private constructor(
         }
     }
 
-    /**
-     * Queues one complete CSM frame.  Call [awaitReady] successfully first.
-     *
-     * A false result from the link can mean that a previous chunk of this frame was accepted.  In
-     * that case continuing would corrupt CSM framing, so the owned link is closed and an exception
-     * is thrown instead of returning a partial-send result.
-     */
     fun send(frame: Iap2Frame, timeoutMillis: Long = DEFAULT_SEND_TIMEOUT_MILLIS) {
         requireTimeout(timeoutMillis)
         synchronized(sendLock) {
@@ -89,11 +71,28 @@ class Iap2CsmChannel private constructor(
         }
     }
 
-    /**
-     * Returns the next complete CSM frame, null on timeout or clean close, and throws on failure.
-     * A single underlying control payload can decode into several frames; the remainder stays in a
-     * bounded queue for later calls.
-     */
+    fun sendBestEffort(frame: Iap2Frame, timeoutMillis: Long = DEFAULT_SEND_TIMEOUT_MILLIS): Boolean {
+        requireTimeout(timeoutMillis)
+        synchronized(sendLock) {
+            try {
+                checkOpen()
+            } catch (failure: Error) {
+                fatal(failure)
+            }
+            val peerLimit = link.peerMaxControlPayloadBytes()
+                ?: throw IllegalStateException("CSM send requires a successful iAP2 awaitReady")
+            val chunks = Iap2CsmFramer.splitForLink(frame, peerLimit)
+            if (chunks.size != 1) return false
+            return try {
+                link.sendControlAwaitCapacity(chunks[0], timeoutMillis)
+            } catch (failure: Throwable) {
+                if (failure is Error) fatal(failure)
+                failClosed(failure)
+                false
+            }
+        }
+    }
+
     fun recv(timeoutMillis: Long): Iap2Frame? {
         requireTimeout(timeoutMillis)
         synchronized(receiveLock) {
@@ -125,7 +124,6 @@ class Iap2CsmChannel private constructor(
         }
     }
 
-    /** Closes the owned iAP2 link and its owned byte stream. */
     override fun close() {
         val close = synchronized(stateLock) {
             if (closed) false else {
@@ -167,25 +165,23 @@ class Iap2CsmChannel private constructor(
         }
     }
 
-    /** Records a terminal error, breaks a blocked receiver, then always throws that error. */
     private fun failClosed(failure: Throwable): Nothing {
         val terminal = terminalize(failure)
         try {
             close()
         } catch (closeFailure: Throwable) {
             if (closeFailure is Error) throw closeFailure
-            // vc243：不再把 closeFailure 挂到 terminal 的抑制链（API19 遇环会自递归）。
+
         }
         throw terminal
     }
 
-    /** Closes best-effort before propagating the original fatal VM or transport error. */
     private fun fatal(error: Error): Nothing {
         terminalize(error)
         try {
             close()
         } catch (_: Throwable) {
-            // The original Error is the failure the caller must observe.
+
         }
         throw error
     }
@@ -197,7 +193,7 @@ class Iap2CsmChannel private constructor(
                 terminalFailure = failure
                 return failure
             }
-            // vc243：只保留首个失败，不再串抑制链（API19 printStackTrace 遇环会自递归）。
+
             return prior
         }
     }
@@ -225,19 +221,15 @@ class Iap2CsmChannel private constructor(
         private const val MAX_TIMEOUT_MILLIS = 5 * 60 * 1_000L
         private const val DEFAULT_SEND_TIMEOUT_MILLIS = 5_000L
 
-        /** Opens the owned iAP2 link over an owned carkit stream. */
         fun open(underlying: BlockingDuplexByteStream): Iap2CsmChannel =
             Iap2CsmChannel(Iap2LinkChannel.open(underlying))
 
-        /** Opens the owned iAP2 link over an owned wireless RFCOMM stream. */
         fun openWireless(underlying: BlockingDuplexByteStream): Iap2CsmChannel =
             Iap2CsmChannel(Iap2LinkChannel.openWireless(underlying))
 
-        /** [BT-PROBE] t3 蓝牙兼容实验：按 probeMode 轮换无线握手策略（0=现行 1=静默 2=主动）。 */
         fun openWirelessProbe(underlying: BlockingDuplexByteStream, probeMode: Int): Iap2CsmChannel =
             Iap2CsmChannel(Iap2LinkChannel.openWirelessProbe(underlying, probeMode))
 
-        /** Opens the owned iAP2 link over an AirPlay type-130 tunnel. */
         fun openTunnel(underlying: BlockingDuplexByteStream): Iap2CsmChannel =
             Iap2CsmChannel(Iap2LinkChannel.openTunnel(underlying))
     }

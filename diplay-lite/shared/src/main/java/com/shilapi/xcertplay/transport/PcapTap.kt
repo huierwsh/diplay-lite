@@ -3,20 +3,6 @@ package com.shilapi.xcertplay.transport
 import java.io.File
 import java.io.FileOutputStream
 
-/**
- * fe6t1（FE-6 数据流抓包，无 root）：应用层 pcap 采集。
- *
- * Tap 点在 NcmUsbBridge——入站 pollFrame()/出站 send() 的帧边界都是完整以太网帧，
- * 直接以 LINKTYPE_ETHERNET 原样落盘（不做伪 MAC 改写，方向由 Wireshark 按源/目的
- * IP 判读）。不依赖 tcpdump/root，全平台可用。
- *
- * 环形策略：单文件写满 maxFileBytes 换下一个，保留最近 maxFiles 个（wedge 类问题
- * 需要的是断链前最后几十秒，滚动覆盖即可，避免长期抓包撑爆存储）。
- *
- * 由设置页开关控制（PcapTap 单例），bridge 侧在未启动时零开销直返。
- * 文件落在 app 外部私有目录（Android/data/<pkg>/files/pcap/），无 root 可经
- * 文件管理器/USB 直接取出。
- */
 object PcapTap {
     const val DIR_INBOUND = 0
     const val DIR_OUTBOUND = 1
@@ -63,7 +49,7 @@ object PcapTap {
     }
 
     fun writeFrame(frame: ByteArray, direction: Int) {
-        // 热路径：未启用时无锁直返。
+
         if (out == null) return
         synchronized(lock) {
             val stream = out ?: return
@@ -81,7 +67,7 @@ object PcapTap {
                 stream.write(frame, 0, len)
                 fileBytes += 16L + len
                 frameCount++
-                // 方向进日志不进包：0=in / 1=out 由统计行体现（包内容本身已有 IP 方向）。
+
                 if (frameCount % 4096L == 0L) {
                     android.util.Log.i(
                         "PcapTap",
@@ -90,7 +76,7 @@ object PcapTap {
                 }
                 if (fileBytes >= maxFileBytes) rollFileLocked()
             } catch (_: Exception) {
-                // 存储满/IO 异常：静默停录，绝不影响会话。
+
                 stopLocked()
             }
         }
@@ -103,8 +89,8 @@ object PcapTap {
             writeU32(global, 0, PCAP_MAGIC)
             writeU16(global, 4, VERSION_MAJOR)
             writeU16(global, 6, VERSION_MINOR)
-            writeU32(global, 8, 0) // thiszone
-            writeU32(global, 12, 0) // sigfigs
+            writeU32(global, 8, 0)
+            writeU32(global, 12, 0)
             writeU32(global, 16, SNAPSHOT_LEN)
             writeU32(global, 20, LINKTYPE_ETHERNET)
             it.write(global)

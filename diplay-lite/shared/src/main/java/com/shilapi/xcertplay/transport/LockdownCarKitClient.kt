@@ -4,13 +4,6 @@ import java.io.Closeable
 import java.security.GeneralSecurityException
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * Blocking minimum Lockdown path that opens the `com.apple.carkit.service` byte stream.
- *
- * Connect, plist receive, and TLS engine budgets are five seconds; writes retain the underlying
- * transport's bounded timeout. The returned stream is owned by the caller. This client never
- * closes its caller-owned [Iap2UsbMuxHost], persists a record, sends iAP2, or performs UI work.
- */
 class LockdownCarKitClient(
     private val host: Iap2UsbMuxHost,
 ) {
@@ -104,7 +97,6 @@ class LockdownCarKitClient(
         }
     }
 
-    /** Keeps the Lockdown session that created carkit alive for the service stream's lifetime. */
     private class CarkitServiceStream(
         private val service: BlockingDuplexByteStream,
         private val lockdown: Closeable,

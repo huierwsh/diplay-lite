@@ -1,8 +1,5 @@
 package com.shilapi.xcertplay.network
 
-/**
- * JNI bindings for userspace lwIP NCM relay.
- */
 class LwipNcmNative(
     private val onTxFrameCallback: (ByteArray) -> Unit,
 ) {
@@ -12,7 +9,7 @@ class LwipNcmNative(
         try {
             System.loadLibrary("lwip_ncm_relay")
         } catch (_: UnsatisfiedLinkError) {
-            // Expected in host-side unit tests without NDK shared library loaded
+
         }
     }
 
@@ -63,7 +60,6 @@ class LwipNcmNative(
         }
     }
 
-    /** Called under the native core lock; must not acquire the native-handle monitor. */
     fun onTxFrame(frame: ByteArray) {
         onTxFrameCallback(frame)
     }

@@ -2,9 +2,9 @@ package com.shilapi.xcertplay.hud
 
 internal data class BydHudGuidance(
     val distanceMeters: Int,
-    /** Native HUD arrow (field 28). */
+
     val maneuver: Int,
-    /** Gaode maneuver code: selects the HUD icon (field 8). */
+
     val gaode: Int = 0,
     val road: String = "",
     val arrivalEpochSeconds: Long? = null,
@@ -26,7 +26,6 @@ internal enum class BydHudRouteChange {
     CLEAR,
 }
 
-/** Decodes the iAP2 route-guidance subset needed by the BYD windshield HUD and cluster. */
 internal class BydHudRouteState(private val nanoTime: () -> Long = System::nanoTime) {
     private data class Maneuver(val type: Int, val drivingSide: Int, val afterRoad: String)
 
@@ -62,7 +61,6 @@ internal class BydHudRouteState(private val nanoTime: () -> Long = System::nanoT
         )
     }
 
-    /** Next maneuver as Apple sent it, for outputs with a richer icon set than the HUD. */
     fun currentApple(): BydAppleManeuver? {
         val maneuver = activeManeuver() ?: return null
         return BydAppleManeuver(
@@ -95,7 +93,6 @@ internal class BydHudRouteState(private val nanoTime: () -> Long = System::nanoT
         return maneuvers[activeIndex]
     }
 
-    // The road the driver turns onto is what the next instruction is about; fall back to the current one.
     private fun roadFor(maneuver: Maneuver): String = maneuver.afterRoad.ifEmpty { currentRoad }
 
     private fun parseRouteUpdate(data: ByteArray): BydHudRouteChange {
@@ -121,13 +118,10 @@ internal class BydHudRouteState(private val nanoTime: () -> Long = System::nanoT
             }
         }
 
-        // Only NoRouteSet (0) and Arrived (2) end the route.
         if (state == 0 || state == 2) {
             return if (clear()) BydHudRouteChange.CLEAR else BydHudRouteChange.NONE
         }
-        // The iPhone briefly sends an empty current list every few seconds and while rerouting. Keep the last
-        // maneuver (and the cached 0x5202 details, which are never resent) and hide it only if the list stays
-        // empty; the bridges' 1 s tick clears the outputs once current() turns null.
+
         if (listPresent && firstManeuver == null) {
             if (emptyListSinceNs == null) emptyListSinceNs = nanoTime()
             return BydHudRouteChange.NONE
@@ -190,7 +184,6 @@ internal class BydHudRouteState(private val nanoTime: () -> Long = System::nanoT
 
     private fun u64(data: ByteArray, offset: Int): Long = (u32(data, offset) shl 32) or u32(data, offset + 4)
 
-    // iAP2 utf8 parameters are NUL-terminated.
     private fun utf8(data: ByteArray, offset: Int, length: Int): String {
         var end = offset
         while (end < offset + length && data[end] != 0.toByte()) end++

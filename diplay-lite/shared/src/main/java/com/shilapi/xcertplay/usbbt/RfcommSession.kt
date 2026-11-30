@@ -1,13 +1,5 @@
 package com.shilapi.xcertplay.usbbt
 
-/**
- * vc181（外置 USB 蓝牙 C/D 批）：RFCOMM 会话（一条 L2CAP 通道上的多路复用）。
- * 移植自上游参考实现 usbbt.RfcommSession.java。
- *
- * 控制帧（DLCI 0）处理 UA/SABM-应答/DISC/DM/UIH(MCC)；MCC 覆盖
- * PN(0x20)/MSC(0x38)/RPN(0x24)/Test(0x08)/FCon/FCoff/NSC(0x04)。
- * 所有状态在 [lock] 下变更；协议帧经 [transmit]（L2CAP write）发出。
- */
 internal class RfcommSession(
     val initiator: Boolean,
     private val serverChannels: Set<Int>,
@@ -24,10 +16,8 @@ internal class RfcommSession(
     var targetDlci: Int? = null
     private val negotiated = HashMap<Int, RfcommFrames.Pn>()
 
-    /** 单帧最大 info 长度：min(672, L2CAP 对端 MTU) - 6，下限 23。 */
     fun maxFrameSize(): Int = maxOf(minOf(672, remoteL2capMtu()) - 6, 23)
 
-    /** L2CAP 通道已开：initiator 时立即对 DLCI 0 发 SABM 建控制通道。 */
     fun start(serverChannel: Int) {
         synchronized(lock) {
             targetDlci = (serverChannel and 31) shl 1
@@ -36,7 +26,6 @@ internal class RfcommSession(
         log("rfcomm: opening the peer's server channel $serverChannel")
     }
 
-    /** 收到 DLCI 0 控制帧（调用方持 session.lock）。 */
     fun onControlFrame(frame: RfcommFrames.Frame, replies: ArrayList<ByteArray>) {
         when (frame.type) {
             RfcommFrames.TYPE_DM -> {
@@ -60,7 +49,7 @@ internal class RfcommSession(
                 sessionOpen = true
                 val target = targetDlci ?: return
                 if (opening == null && dlcs[target] == null) {
-                    // UA 后发起 PN 协商（credit-based，帧长我方上限）
+
                     val max = maxFrameSize()
                     replies.add(
                         RfcommFrames.build(
@@ -70,13 +59,13 @@ internal class RfcommSession(
                                 true,
                                 byteArrayOf(
                                     (target and 63).toByte(),
-                                    0xf0.toByte(), // convergence=15（要 credit）<<4 | reserved
-                                    7.toByte(), // priority
-                                    0, // ack timer
+                                    0xf0.toByte(),
+                                    7.toByte(),
+                                    0,
                                     (max and 0xff).toByte(),
                                     ((max ushr 8) and 0xff).toByte(),
-                                    0, // max retries
-                                    7.toByte(), // initial credits
+                                    0,
+                                    7.toByte(),
                                 ),
                             ),
                         ),
@@ -87,7 +76,6 @@ internal class RfcommSession(
         }
     }
 
-    /** UIH 控制帧：拆 MCC 列表逐条处理。 */
     private fun onMccUiH(info: ByteArray, replies: ArrayList<ByteArray>) {
         val commands = ArrayList<RfcommFrames.Mcc>()
         var off = 0
@@ -96,7 +84,7 @@ internal class RfcommSession(
             if (header and 1 == 0) break
             val type = header ushr 2
             val command = header and 2 != 0
-            // 变长（EA）读长度
+
             var len = 0
             var shift = 0
             var cursor = off + 1
@@ -134,11 +122,7 @@ internal class RfcommSession(
                                 "rfcomm: PN dlci=${pn.dlci} frame=${pn.frameSize}->$negotiatedFrame " +
                                     "credits=${if (creditBased) "on (peer gives ${pn.credits})" else "off"}",
                             )
-                            // 回应答帧：credit-based 时 convergence=14、credits=7
-                            // vc230：MCC 的 C/R 位必须是 0（响应）。上游 onMcc$reply 就是
-                            // `RfcommFrames.mcc(i, false, bArr)`；此前写成 true（命令），
-                            // iPhone 会把我们的 PN 应答当成新的 PN 命令、再回一个 PN 应答，
-                            // 然后双方都等对方发 SABM → DLC 永远不打开（vc229 实测卡在这里）。
+
                             replies.add(
                                 RfcommFrames.build(
                                     0, RfcommFrames.TYPE_UIH, null, initiator, false,
@@ -181,7 +165,7 @@ internal class RfcommSession(
                         }
                     }
                     MCC_RPN -> {
-                        // 远端端口协商：原样回（参数不足时用上游同款默认八字节）
+
                         val reply = if (value.size < 8) {
                             val first = value.firstOrNull()?.toByte() ?: 3.toByte()
                             byteArrayOf(first, 3, 3, 0, 17, 19, 127, 63)
@@ -191,7 +175,7 @@ internal class RfcommSession(
                         replies.add(RfcommFrames.build(0, RfcommFrames.TYPE_UIH, null, initiator, false, RfcommFrames.mcc(MCC_RPN, false, reply)))
                     }
                     MCC_TEST -> {
-                        // 上游对 Test 原样回显
+
                         replies.add(RfcommFrames.build(0, RfcommFrames.TYPE_UIH, null, initiator, false, RfcommFrames.mcc(MCC_TEST, false, value)))
                     }
                     MCC_FCON, MCC_FCOFF -> {
@@ -211,7 +195,7 @@ internal class RfcommSession(
                         val unsupported = value.firstOrNull()?.toInt()?.and(0xff) ?: 0
                         log("rfcomm: peer does not support command 0x%02x".format(unsupported))
                         if (initiator && (unsupported ushr 2) == MCC_PN && targetDlci != null) {
-                            // 对端不认 PN：退回直接 SABM 建通道（无 credit 流控）
+
                             sendSabmLocked(targetDlci!!, null, replies)
                         }
                     }
@@ -251,7 +235,6 @@ internal class RfcommSession(
         )
     }
 
-    /** 收到非 0 DLCI 帧。replies=回帧；opened=本帧新建成的 DLC（回调 host）。 */
     fun onDlcFrame(
         frame: RfcommFrames.Frame,
         replies: ArrayList<ByteArray>,
@@ -270,7 +253,7 @@ internal class RfcommSession(
                 }
             }
             RfcommFrames.TYPE_SABM -> {
-                // 对端主动开我们的 server channel（本实现为纯客户端，一律拒）
+
                 val serverChannel = dlci ushr 1
                 if (!sessionOpen || !serverChannels.contains(serverChannel)) {
                     log("rfcomm: refused DLCI $dlci (server channel $serverChannel)")
@@ -340,7 +323,6 @@ internal class RfcommSession(
         }
     }
 
-    /** 发 SABM 建 DLC（PN 应答后或 PN 被拒的兜底）。 */
     fun sendSabmLocked(dlci: Int, pn: RfcommFrames.Pn?, replies: ArrayList<ByteArray>) {
         if (opening == null && dlcs[dlci] == null) {
             val dlc = RfcommDlc(this, dlci)
@@ -354,7 +336,6 @@ internal class RfcommSession(
         }
     }
 
-    /** L2CAP 通道关闭：全会话拆除（调用方持锁外触发 ended 回调）。 */
     fun onL2capClosed() {
         val all: List<RfcommDlc>
         synchronized(lock) {
@@ -369,13 +350,13 @@ internal class RfcommSession(
     }
 
     companion object {
-        private const val MCC_NSC = 4 // 0x04
-        private const val MCC_TEST = 8 // 0x08
-        private const val MCC_FCOFF = 24 // 上游字节行为（0x18 口径）
-        private const val MCC_RPN = 36 // 0x24
-        private const val MCC_RLS = 20 // 0x14
-        private const val MCC_PN = 32 // 0x20
-        private const val MCC_MSC = 56 // 0x38
-        private const val MCC_FCON = 40 // 0x28
+        private const val MCC_NSC = 4
+        private const val MCC_TEST = 8
+        private const val MCC_FCOFF = 24
+        private const val MCC_RPN = 36
+        private const val MCC_RLS = 20
+        private const val MCC_PN = 32
+        private const val MCC_MSC = 56
+        private const val MCC_FCON = 40
     }
 }

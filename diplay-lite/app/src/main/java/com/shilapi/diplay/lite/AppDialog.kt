@@ -12,35 +12,6 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 
-/**
- * vc161：自绘弹窗 —— **应用内覆盖层，不新建 Window**。
- *
- * ## 为什么不用 AlertDialog
- *
- * Manifest 里 MainActivity 是 `android:screenOrientation="landscape"` +
- * `configChanges="orientation|screenSize|…"` 自处理，运行时再由 `applyOrientationMode()`
- * 强制竖屏。此时 **Activity 自己的视图树是竖屏口径**，但 **Dialog 是独立 Window
- * （TYPE_APPLICATION 子窗口），由 WMS 按 display 坐标系定位** —— 它会被居中于横屏
- * frame（3080），中心点落在竖屏视口之外，表现为「弹窗右侧被裁、正文截断、按钮半露」。
- *
- * 两次修复都失败，因为攻错了方向：
- * - vc158 锚点 `displayMetrics` 短边 ×0.9 → 仍右溢
- * - vc160 锚点 `decorView.width` ×0.9 + `setGravity(CENTER)` → **同条件仍右溢**
- *
- * 宽度两次都算对了；问题在**定位参照系**。`setGravity(CENTER)` 无效正是因为它居中的
- * 参照系本身就是错的。
- *
- * ## 本组件的解法
- *
- * 与 `MainActivity.errorCardView` 同一思路：卡片直接挂到 Activity 的 content frame，
- * 活在 Activity 自己的视图树里，边界天然继承正确口径，彻底绕开 WMS frame。
- *
- * API 刻意与 `AlertDialog.Builder` 对齐（setTitle / setMessage / setView / setItems /
- * setSingleChoiceItems / setPositiveButton / setNegativeButton / setNeutralButton /
- * setCancelable / setOnCancelListener / setOnDismissListener / create / show），
- * 便于调用点机械替换。**回调首参直接给 AppDialog**（不是 DialogInterface），
- * 因此 `{ d, _ -> d.dismiss() }` 这类写法照旧可用。
- */
 class AppDialog private constructor(
     private val activity: Activity,
     private val overlay: FrameLayout,
@@ -55,13 +26,10 @@ class AppDialog private constructor(
     private var showing = false
     private var cancelled = false
 
-    /** vc207：内容限高占视口比例（默认 0.7；横屏配对窗放宽到 0.9）。show() 前设置生效。 */
     internal var maxHeightFraction = 0.7f
 
-    /** vc207：底栏按钮高度 dp（默认 46；横屏 dbar 36）。改完需 renderButtons() 重绘。 */
     internal var buttonHeightDp = 46
 
-    // 单选列表（setSingleChoiceItems）
     internal var singleItems: Array<out String>? = null
     internal var singleChecked = -1
     internal var onSingleChoice: ((AppDialog, Int) -> Unit)? = null
@@ -71,10 +39,8 @@ class AppDialog private constructor(
         messageView?.text = text
     }
 
-    /** 当前单选选中项（对应 AlertDialog.listView.checkedItemPosition）。 */
     fun getCheckedItemPosition(): Int = singleChecked
 
-    /** 实例级换主按钮（自启等待框超时后把主按钮换成「确定」）。 */
     fun setPositiveButton(text: String, onClick: ((AppDialog) -> Unit)? = null) {
         spec = spec.copy(
             positive = if (onClick == null) {
@@ -86,7 +52,6 @@ class AppDialog private constructor(
         renderButtons()
     }
 
-    /** vc206：运行期整组换按钮（配对窗三态切换；null=移除该侧按钮）。 */
     internal fun setButtons(negative: ButtonSpec?, positive: ButtonSpec?) {
         spec = spec.copy(negative = negative, positive = positive)
         renderButtons()
@@ -111,8 +76,7 @@ class AppDialog private constructor(
             (hostW * 0.9f).toInt().coerceAtMost(hostW),
             FrameLayout.LayoutParams.WRAP_CONTENT,
         ).apply { gravity = Gravity.CENTER }
-        // 内容区「包内容、限高 70% 视口」——不能写死高度，否则短内容（如退出确认）
-        // 会在正文与按钮之间留出一大段空白（K60 实测：固定 70% 高时中间空 ~900px）
+
         scroller.maxHeight = (hostH * maxHeightFraction).toInt()
         scroller.layoutParams = LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT,
@@ -129,7 +93,6 @@ class AppDialog private constructor(
         showing = true
     }
 
-    /** 由返回键 / 点遮罩触发的关闭（会额外回调 cancelListener）。 */
     internal fun cancel() {
         cancelled = true
         dismiss()
@@ -148,10 +111,6 @@ class AppDialog private constructor(
 
     fun isShowing(): Boolean = showing
 
-    /**
-     * vc238：内容滚动区的真实可视高度（show 且至少完成一次布局后有效；0=尚未就绪）。
-     * 供横屏双列按实际视口校正列高，避免依赖 dialog 尚未就绪时的屏幕尺寸估算。
-     */
     internal fun contentViewportHeight(): Int {
         if (scroller.height <= 0) return 0
         val content = scroller.getChildAt(0) ?: return 0
@@ -225,7 +184,7 @@ class AppDialog private constructor(
             setPadding(dp(18), 0, dp(18), 0)
             when (bs.style) {
                 ButtonSpec.STYLE_LINE -> {
-                    // 设计稿 .dbtn.line：透明底 + ACCENT 描边 + ACCENT 字
+
                     setTextColor(Ui.ACCENT)
                     background = GradientDrawable().apply {
                         setColor(Color.TRANSPARENT)
@@ -261,13 +220,11 @@ class AppDialog private constructor(
         val onClick: (AppDialog) -> Unit,
     ) {
         companion object {
-            /** ACCENT 实心主按钮（原有默认形态）。 */
+
             const val STYLE_PRIMARY = 0
 
-            /** vc206：线框次按钮（取消/关闭；设计稿 §03 .dbtn.line）。 */
             const val STYLE_LINE = 1
 
-            /** vc206：置灰禁用（配对进行中占位；设计稿 .dbtn.gray：底 #2E3B52@52%、字 #7F91AB）。 */
             const val STYLE_GRAY = 2
         }
     }
@@ -298,10 +255,6 @@ class AppDialog private constructor(
         fun setMessage(text: CharSequence) = apply { message = text }
         fun setView(v: View) = apply { customView = v }
 
-        /**
-         * 普通列表项：与 AlertDialog 一致，**选中后自动关闭**。
-         * （单选列表 setSingleChoiceItems 相反——点选只改选中态，等用户按「保存」。）
-         */
         fun setItems(list: Array<out String>, listener: (AppDialog, Int) -> Unit) = apply {
             items = list
             onItem = { d, which ->
@@ -320,15 +273,6 @@ class AppDialog private constructor(
             onSingleChoice = listener
         }
 
-        /**
-         * vc165：**点按钮即关闭**（与原 AlertDialog 行为一致）。
-         *
-         * 此前只在 listener 为 null 时才 dismiss，而这些回调大多**没有自己关闭弹窗**
-         * （原 AlertDialog 是自动关的，所以调用方从来没写过 dismiss）——
-         * 表现即「点了没反应」：音视频传输方式弹窗的「取消」、运行日志的「清空」
-         * 只做刷新/清缓冲然后弹窗杳然不动（K60 实测实锤）。
-         * 现统一：先回调，再关闭。
-         */
         fun setPositiveButton(text: String, listener: ((AppDialog, Int) -> Unit)? = null) = apply {
             positive = buttonSpec(text, listener)
         }
@@ -393,7 +337,7 @@ class AppDialog private constructor(
                 content.addView(messageView)
             }
             customView?.let { content.addView(it) }
-            // 单选列表容器（build() 末尾回填数据与回调后重绘）
+
             val singleBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
             content.addView(singleBox)
             val itemCb = onItem
@@ -454,7 +398,7 @@ class AppDialog private constructor(
                 buttonBar = buttonBar,
                 spec = Spec(negative, neutral, positive),
             )
-            // setItems 的行需要在 dialog 构造后才能拿到自身引用
+
             pending = dialog
             dialog.singleContainer = singleBox
             dialog.singleItems = singleItems
@@ -468,12 +412,10 @@ class AppDialog private constructor(
             return dialog
         }
 
-        /** inflate 期间行点击需要 dialog 自身；build() 里回填。 */
         private var pending: AppDialog? = null
     }
 }
 
-/** 包内容、限高的滚动区：短内容不留白，长内容可滚（按钮不被顶出屏幕）。 */
 private class MaxHeightScrollView(context: android.content.Context) : ScrollView(context) {
     var maxHeight = Int.MAX_VALUE
 

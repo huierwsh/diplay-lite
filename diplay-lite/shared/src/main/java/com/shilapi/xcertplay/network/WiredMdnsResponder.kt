@@ -11,25 +11,12 @@ import java.net.MulticastSocket
 import java.net.NetworkInterface
 import java.util.concurrent.atomic.AtomicBoolean
 
-/**
- * vc110（T3 KK 域）：自研有线 mDNS 应答器，替换 JmDNS。
- *
- * 根因（20261018 T3 pcap 取证）：JmDNS 在 KK 3.4 内核的 tun0 上周期通告能发
- * （pcap 可见完整 TXT 通告），但 ff02::fb 查询零应答——iPhone 重复查询
- * `_airplay`/`_raop` 拿不到回应，拒绝建 RTSP，会话卡「有线链路建立中」。
- * 同代码在 ONEPLUS5（API29）正常，判定为 JmDNS 在老内核 tun 组播接收失效。
- *
- * 本应答器直接在 tun0 上 MulticastSocket join ff02::fb 收查询，解析问题段后
- * 按查询类型回 PTR/SRV/TXT/AAAA（单播回查询源，RFC 6762 QU 风格），并保留
- * 开局 3 次周期通告。不依赖内核组播回环之外的任何机制。
- */
 class WiredMdnsResponder(
     private val bindAddress: InetAddress,
     private val airPlayConfig: AirPlayConfig,
     private val identity: AirPlayIdentity,
     private val onDiagnostic: (String) -> Unit = {},
-    // 2026-11-07：内核 NCM 实验。strictBind=true 时只允许绑 kernel 网卡地址，
-    // 绝不回退 0.0.0.0；失败原因写进 lastFailure，由控制器当场结束会话（不静默降级）。
+
     private val strictBind: Boolean = false,
     private val kernelInterfaceName: String? = null,
 ) {
@@ -44,55 +31,41 @@ class WiredMdnsResponder(
     private var replySeen = 0
     private var unmatchedSeen = 0
 
-    /**
-     * vc127（KK 实测）：socket send 到 link-local 目标抛 SocketException（KK sendto
-     * 坑）——进程内出向旁路：手工组完整以太网帧（dst MAC=查询者源 MAC，由 bridge
-     * 入向帧头取）经 NcmUsbBridge.send 直发 USB，绕开内核与 socket 层。
-     */
     @Volatile
     var inlineFrameSender: ((ByteArray) -> Unit)? = null
     private var hostMacCache: ByteArray? = null
 
-    /** 出向帧源 MAC：取开局通告帧的源（我们自己 fd00::2 的通告经 bridge 出向，无 MAC 可抄）——
-     *  改由首个入向帧带出的本端 MAC（CarPlayController 从 hostMac 注入）。 */
     fun setHostMac(mac: ByteArray) {
         hostMacCache = mac.copyOf()
     }
 
-    /** 最近一条查询的源 MAC（inline 组帧用）。 */
     private var lastQueryMac: ByteArray? = null
-    /** 最近一条查询的真实源端口（inline 组帧用）。 */
+
     private var lastQueryPort = SOCKET_PORT
 
-    /**
-     * vc132（长 pcap 定案）：iPhone 收到 SRV(AAAA=fd00::2) 后不 SYN——fd00::/64
-     * 在 iPhone 侧无 on-link 路由（它发的 RS=组播 ICMPv6 一直在要 RA）。补齐
-     * IPv6 邻居面：RS→RA（宣告 fd00::/64 on-link+auto）、NS→NA（fd00::2 MAC 解析）、
-     * 周期 RA。全部走 inline 出向直发 USB。
-     */
     fun acceptIcmpv6Frame(frame: ByteArray, icmpOff: Int, icmpType: Int) {
         val sender = inlineFrameSender ?: return
         val srcIp = frame.copyOfRange(14 + 8, 14 + 24)
         val srcMac = frame.copyOfRange(6, 12)
         val hostMac = hostMacCache ?: return
-        // RFC 4861：RA/NA 源地址必须是 link-local，否则 iPhone 内核直接丢弃
+
         val llSrc = byteArrayOf(0xfe.toByte(), 0x80.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2)
         when (icmpType) {
-            133 -> { // Router Solicitation → 单播 RA + 组播 RA
+            133 -> {
                 val mcastMac = byteArrayOf(0x33, 0x33, 0, 0, 0, 1)
                 val allNodes = byteArrayOf(0xff.toByte(), 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
                 sendIcmpv6(sender, hostMac, srcMac, llSrc, srcIp, buildRa())
                 sendIcmpv6(sender, hostMac, mcastMac, llSrc, allNodes, buildRa())
                 onDiagnostic("wired icmpv6 RA replied to RS")
             }
-            135 -> { // Neighbor Solicitation → NA(target, 我们 MAC)
+            135 -> {
                 if (icmpOff + 24 <= frame.size) {
                     val target = frame.copyOfRange(icmpOff + 4, icmpOff + 20)
                     val na = ByteArray(24)
                     na[0] = 136.toByte(); na[1] = 0
-                    na[4] = 0x20 // Solicited
+                    na[4] = 0x20
                     target.copyInto(na, 8)
-                    na[20] = 2; na[21] = 1 // option: target link-layer address
+                    na[20] = 2; na[21] = 1
                     hostMac.copyInto(na, 22)
                     sendIcmpv6(sender, hostMac, srcMac, llSrc, srcIp, na)
                     onDiagnostic("wired icmpv6 NA replied")
@@ -102,17 +75,17 @@ class WiredMdnsResponder(
     }
 
     private fun buildRa(): ByteArray {
-        // RA 头 16B：type(0) code(1) cksum(2-3) cur_hop(4) flags(5) lifetime(6-7) reachable(8-11) retrans(12-15)
+
         val ra = ByteArray(16 + 32)
         ra[0] = 134.toByte(); ra[1] = 0
-        ra[4] = 64 // cur hop limit（注意：cksum 在 2-3，vc134 曾错位写到这里）
-        ra[6] = 0; ra[7] = 0 // router lifetime=0（非默认路由器，仅 on-link prefix）
-        // option: Prefix Information fd00::/64, L=1 A=1（offset 16 起）
+        ra[4] = 64
+        ra[6] = 0; ra[7] = 0
+
         val p = 16
-        ra[p] = 3; ra[p + 1] = 4 // type=3, len=4*8=32B
-        ra[p + 2] = 64 // prefix length
-        ra[p + 3] = 0xC0.toByte() // L=1, A=1
-        // valid=86400 / preferred=14400（手写，writeU32 只有流版本）
+        ra[p] = 3; ra[p + 1] = 4
+        ra[p + 2] = 64
+        ra[p + 3] = 0xC0.toByte()
+
         for ((idx, v) in listOf(p + 4 to 86400, p + 8 to 14400)) {
             ra[idx] = ((v ushr 24) and 0xff).toByte(); ra[idx + 1] = ((v ushr 16) and 0xff).toByte()
             ra[idx + 2] = ((v ushr 8) and 0xff).toByte(); ra[idx + 3] = (v and 0xff).toByte()
@@ -136,11 +109,11 @@ class WiredMdnsResponder(
             frame[12] = 0x86.toByte(); frame[13] = 0xdd.toByte()
             frame[14] = 0x60
             frame[18] = ((icmpLen ushr 8) and 0xff).toByte(); frame[19] = (icmpLen and 0xff).toByte()
-            frame[20] = 58 // ICMPv6
+            frame[20] = 58
             frame[21] = 255.toByte()
             srcIp.copyInto(frame, 22); dstIp.copyInto(frame, 38)
             icmpPayload.copyInto(frame, 54)
-            // ICMPv6 checksum（IPv6 伪头）
+
             var sum = 0L
             fun feed(b: ByteArray, off: Int, len: Int) {
                 var i = off
@@ -160,7 +133,6 @@ class WiredMdnsResponder(
         }
     }
 
-    /** 开局周期组播 RA（iPhone 上电晚于我们也能收到）。 */
     fun sendPeriodicRa() {
         val sender = inlineFrameSender ?: return
         val hostMac = hostMacCache ?: return
@@ -169,14 +141,8 @@ class WiredMdnsResponder(
             llSrc, byteArrayOf(0xff.toByte(), 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1), buildRa())
     }
 
-    /**
-     * vc125（KK 实测）：内核对 tun 组播不投递应用 socket（snmp6 InMcastPkts 增长但
-     * socket 零收）——进程内旁路入口：NCM bridge 把入向以太网帧直喂本方法，绕开内核。
-     * 解析 IPv6/UDP(dst=5353) 取查询 payload，按源地址单播应答（与 receiveLoop 同路径）。
-     */
     fun acceptFrame(frame: ByteArray) {
-        // vc136 审查修复：ICMPv6（RA/NA）处理不依赖 mDNS txt——responder 未起
-        // （JmDNS 回退）时 RS/NS 也要应答，否则 iPhone 永远装不上 on-link 路由
+
         try {
             if (frame.size < 62 || frame[12] != 0x86.toByte() || frame[13] != 0xdd.toByte()) return
             if (frame[14 + 6] == 58.toByte()) {
@@ -188,21 +154,21 @@ class WiredMdnsResponder(
         val txt = currentTxt ?: return
         try {
             if (frame.size < 62 || frame[12] != 0x86.toByte() || frame[13] != 0xdd.toByte()) return
-            // IPv6 头：next header @14+6 == UDP(17)
+
             if (frame[14 + 6] != 17.toByte()) return
             val src = frame.copyOfRange(14 + 8, 14 + 24)
             val udpOff = 14 + 40
             if (frame.size < udpOff + 8) return
             val dstPort = ((frame[udpOff + 2].toInt() and 0xff) shl 8) or (frame[udpOff + 3].toInt() and 0xff)
             if (dstPort != SOCKET_PORT) return
-            // 端口对不上=发给别人的；我们自己 socket 5353 端口，源端口也是 5353 正常。
+
             val udpLen = ((frame[udpOff + 4].toInt() and 0xff) shl 8) or (frame[udpOff + 5].toInt() and 0xff)
             val payloadLen = udpLen - 8
-            if (payloadLen < 12) return // 最短 DNS 头
+            if (payloadLen < 12) return
             if (frame.size < udpOff + 8 + payloadLen) return
             val payload = frame.copyOfRange(udpOff + 8, udpOff + 8 + payloadLen)
             val srcAddr = java.net.Inet6Address.getByAddress(null, src, scopeId)
-            // 以太网帧头前 6 字节是目的 MAC（组播查询=33:33:...:fb），源 MAC 在 6-12
+
             lastQueryMac = frame.copyOfRange(6, 12)
             lastQueryPort = (frame[udpOff].toInt() and 0xff shl 8) or (frame[udpOff + 1].toInt() and 0xff)
             val packet = java.net.DatagramPacket(payload, payload.size, srcAddr, lastQueryPort)
@@ -210,9 +176,7 @@ class WiredMdnsResponder(
             if (inlineSeen <= 6 || inlineSeen % 16 == 0) {
                 onDiagnostic("wired mdns inline query #$inlineSeen len=$payloadLen")
             }
-            // vc136 审查修复：应答（含 ncm.send bulkTransfer，超时 2s）异步执行——
-            // iPhone 查询风暴时同步发会阻塞 NCM 入向泵（bridge 热线程），
-            // 触发 stall 误判拆桥；串行单线程同时保证 lastQueryMac/Port 一致性。
+
             inlineWorker.execute { answer(packet, txt) }
         } catch (error: Throwable) {
             onDiagnostic("wired mdns inline answer error: ${error.javaClass.simpleName}: ${error.message}")
@@ -229,7 +193,6 @@ class WiredMdnsResponder(
         airPlayConfig.deviceName.replace(".", "_")
     private val servicePort = airPlayConfig.port
 
-    /** @return true = 应答器已运行；false = 启动失败（调用方回退 JmDNS 通告）。 */
     fun start(): Boolean {
         check(running.compareAndSet(false, true)) { "wired mdns responder already started" }
         return try {
@@ -239,26 +202,18 @@ class WiredMdnsResponder(
             } else {
                 findInterface()
             } ?: throw IllegalStateException("no iface for $bindAddress")
-            // API16：`NetworkInterface#getIndex()` 是 **API 19+**，低版本抛 `NoSuchMethodError`。
-            // 🔴 该异常是 **Error**，下面的 `catch (error: Exception)` 兜不住，会直接把调用线程
-            // 打崩（有线 AirPlay 在 API16~18 上整体不可用）。API<19 没有接口索引，
-            // scopeId 保持 0 ⇒ 后续 `scopeId > 0` 的判断自然走「无 scope」路径。
+
             scopeId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) netIf.index else 0
-            // vc111（KK 实测）：MulticastSocket(port) 双栈默认 bind 在 KK sunxi 内核报
-            // BindException EINVAL；改为未绑定构造 + 显式按 fallback 链 bind：
-            // IPv6 通配 :: → IPv4/双栈通配 → tun 地址本身。
+
             val sock = MulticastSocket(null as java.net.SocketAddress?)
             sock.reuseAddress = true
             var bound = false
             val bindCandidates = if (strictBind) {
-                // 内核模式：只允许绑内核 NCM 网卡地址；做不到就明确失败，不回退通配。
+
                 listOf(bindAddress)
             } else {
                 listOf(
-                    // vc124（KK 实测）：:: 通配（getByName 与原始字节构造均）被 KK
-                    // InetSocketAddress 误判 "link-local without scope id"，fallback 0.0.0.0
-                    // 得到 AF_INET socket 收不到 v6 组播。绑 ULA tun 地址本身（fd00::2，
-                    // 全局 scope 不触发 link-local 检查）即得 AF_INET6 socket。
+
                     bindAddress,
                     InetAddress.getByName("0.0.0.0"),
                 )
@@ -290,9 +245,7 @@ class WiredMdnsResponder(
             worker.isDaemon = true
             worker.start()
             thread = worker
-            // vc187：这里原本打的是 servicePort（AirPlay 端口 7100），与 mDNS 组播组实际
-            // 端口 5353 无关，排障时极易被误读成「应答器占着 7100 抢了 AirPlay 的口」。
-            // 改成打真实的 mDNS 监听端口。
+
             onDiagnostic(
                 "wired mdns responder joined ${MDNS_GROUP_V6}%$scopeId if=${netIf.name} " +
                     "mdnsPort=$SOCKET_PORT airPlayPort=$servicePort",
@@ -349,13 +302,12 @@ class WiredMdnsResponder(
         }
     }
 
-    /** 解析查询问题段，命中服务即构造应答单播回源。 */
     private fun answer(packet: DatagramPacket, txt: Map<String, String>) {
         val data = packet.data
-        if (packet.length < 12 || data[2].toInt() and 0x80 != 0) return // 忽略应答包
+        if (packet.length < 12 || data[2].toInt() and 0x80 != 0) return
         val qd = readU16(data, 4)
         var off = 12
-        var matchedService: String? = null // "airplay" | "raop" | "host"
+        var matchedService: String? = null
         val echoed = ArrayList<Pair<List<String>, Int>>()
         for (i in 0 until qd) {
             if (off >= packet.length) return
@@ -366,9 +318,7 @@ class WiredMdnsResponder(
             off += 4
             echoed.add(labels to qtype)
             val name = labels.joinToString(".").lowercase()
-            // vc136（Legacy 字节码对照定案）：精确匹配才应答。iOS 对含无关记录的
-            // 应答整包丢弃——此前「未命中回全家桶」把 _companion-link/_mobdev2 查询
-            // 全毒化了（应答含 _airplay 记录与查询无关）。Legacy 对这些查询沉默。
+
             if (name.endsWith("_airplay._tcp.local")) {
                 if (matchedService == null) matchedService = "airplay"
             } else if (name.endsWith("_raop._tcp.local")) {
@@ -382,10 +332,7 @@ class WiredMdnsResponder(
             }
         }
         val service = matchedService ?: run {
-            // vc187（t3 实测）：v1.2.20 两条日志都是「查询 69~72 次、应答 0 次」，
-            // 而成功与失败的建链轮次里查询量一致 ⇒ 沉默本身不是建链失败判别因素，
-            // 但「收了却不答」长期无据可查。把问到的名字记下来（节流），
-            // 下一轮据此判断该放行应答还是该继续沉默。
+
             if (unmatchedSeen++ < 8 || unmatchedSeen % 24 == 0) {
                 onDiagnostic(
                     "wired mdns query unmatched #$unmatchedSeen qnames=" +
@@ -394,7 +341,7 @@ class WiredMdnsResponder(
             }
             return
         }
-        // 先编答案段拿记录数，再拼完整包：头(id/flags/qd/an/ns/ar)→问题→答案
+
         val answerBuf = java.io.ByteArrayOutputStream(512)
         var answers = 0
         when (service) {
@@ -404,7 +351,7 @@ class WiredMdnsResponder(
                 )
             }
             "enum" -> {
-                // _services._dns-sd._udp 枚举（Legacy 同款）：告知存在 _airplay/_raop
+
                 answers += writeServiceEnumRecords(answerBuf)
             }
             "raop" -> {
@@ -439,13 +386,12 @@ class WiredMdnsResponder(
         val reply = DatagramPacket(payload, payload.size, target, packet.port)
         try {
             socket?.send(reply)
-            // vc136 审查节流：iPhone 高频查询时逐条打日志会拖垮文件 IO（每条 flush）
+
             if (replySeen++ < 4 || replySeen % 24 == 0) {
                 onDiagnostic("wired mdns replied #$replySeen ${payload.size}B svc=$service")
             }
         } catch (error: Exception) {
-            // vc127：KK sendto 对 link-local 目标抛 SocketException——手工组以太网帧
-            // 经 USB bridge 直发（dst MAC=查询者 MAC，UDP checksum 全算）。
+
             if (sendInlineFrame(payload, packet.address)) {
                 if (replySeen++ < 4 || replySeen % 24 == 0) {
                     onDiagnostic("wired mdns inline replied #$replySeen ${payload.size}B svc=$service")
@@ -456,7 +402,6 @@ class WiredMdnsResponder(
         }
     }
 
-    /** 手工组完整以太网帧（IPv6+UDP+DNS）经 inlineFrameSender 直发 USB。 */
     private fun sendInlineFrame(dnsPayload: ByteArray, dstIp: InetAddress): Boolean {
         val sender = inlineFrameSender ?: return false
         val dstMac = lastQueryMac ?: return false
@@ -466,26 +411,26 @@ class WiredMdnsResponder(
         if (srcIp.size != 16 || dst.size != 16) return false
         val udpLen = 8 + dnsPayload.size
         val frame = ByteArray(14 + 40 + udpLen)
-        // 以太网头
+
         dstMac.copyInto(frame, 0)
         srcMac.copyInto(frame, 6)
         frame[12] = 0x86.toByte(); frame[13] = 0xdd.toByte()
-        // IPv6 头
-        val vtf = (6 shl 28) // version=6, no flow label
+
+        val vtf = (6 shl 28)
         frame[14] = (vtf ushr 24).toByte(); frame[15] = (vtf ushr 16).toByte()
         frame[16] = (vtf ushr 8).toByte(); frame[17] = vtf.toByte()
         frame[18] = ((udpLen ushr 8) and 0xff).toByte(); frame[19] = (udpLen and 0xff).toByte()
-        frame[20] = 17 // next header = UDP
-        frame[21] = 64 // hop limit
+        frame[20] = 17
+        frame[21] = 64
         srcIp.copyInto(frame, 22)
         dst.copyInto(frame, 38)
-        // UDP 头
+
         val udpOff = 54
         frame[udpOff] = (SOCKET_PORT ushr 8).toByte(); frame[udpOff + 1] = SOCKET_PORT.toByte()
         frame[udpOff + 2] = (lastQueryPort ushr 8).toByte(); frame[udpOff + 3] = lastQueryPort.toByte()
         frame[udpOff + 4] = (udpLen ushr 8).toByte(); frame[udpOff + 5] = (udpLen and 0xff).toByte()
         dnsPayload.copyInto(frame, udpOff + 8)
-        // UDP checksum（IPv6 伪头，必须校验通过）
+
         var sum = 0L
         fun feed(b: ByteArray, off: Int, len: Int) {
             var i = off
@@ -494,7 +439,7 @@ class WiredMdnsResponder(
                 i += 2
             }
             if (i < off + len) {
-                // 奇数长度：末字节按高字节补零（RFC 768 padding）——漏算必错
+
                 sum += (b[i].toInt() and 0xff) shl 8
             }
         }
@@ -512,7 +457,6 @@ class WiredMdnsResponder(
         }
     }
 
-    /** PTR+SRV+TXT 三记录（requestedTypes 为空 = 全发）。返回记录数。 */
     private fun writeServiceRecords(
         out: java.io.ByteArrayOutputStream,
         serviceType: String,
@@ -567,33 +511,27 @@ class WiredMdnsResponder(
         return 1
     }
 
-    /**
-     * vc130（T3 pcap 实锤）：iPhone(iOS16+) 有线发现不查 _airplay——先查
-     * _companion-link._tcp（PTR）与 _apple-mobdev2（ANY），无 companion 记录则
-     * 永不进入 AirPlay 建链。补 companion 服务记录：PTR+SRV+TXT（rpMac 等
-     * CompanionLink 基础字段），端口暂复用 AirPlay 监听口观察 iPhone 行为。
-     */
     private fun writeCompanionRecords(out: java.io.ByteArrayOutputStream): Int {
         var count = 0
         val svc = "_companion-link._tcp"
-        // Apple 格式：实例名 = 显示名-随机后缀（6 hex，取 MAC 后 3 字节），非 MAC@名
+
         val macHex = deviceIdMac.replace(":", "")
         val inst = "${airPlayConfig.deviceName}-${macHex.takeLast(6)}"
         val instName = "$inst.$svc.local"
-        // PTR
+
         writeRecordName(out, "$svc.local")
         writeU16(out, 12); writeU16(out, 1); writeU32(out, TTL_120)
         val ptrBuf = java.io.ByteArrayOutputStream(80)
         writeName(ptrBuf, instName.split("."))
         writeLenPrefixed(out, ptrBuf.toByteArray()); count++
-        // SRV
+
         writeRecordName(out, instName)
         writeU16(out, 33); writeU16(out, 1); writeU32(out, TTL_120)
         val srv = java.io.ByteArrayOutputStream(64)
         writeU16(srv, 0); writeU16(srv, 0); writeU16(srv, servicePort)
         writeName(srv, listOf(hostName, "local"))
         writeLenPrefixed(out, srv.toByteArray()); count++
-        // TXT
+
         writeRecordName(out, instName)
         writeU16(out, 16); writeU16(out, 1); writeU32(out, TTL_4500)
         writeLenPrefixed(
@@ -609,7 +547,6 @@ class WiredMdnsResponder(
         return count
     }
 
-    /** _services._dns-sd._udp.local 服务枚举（Legacy 同款）：告知 iPhone 存在 _airplay/_raop。 */
     private fun writeServiceEnumRecords(out: java.io.ByteArrayOutputStream): Int {
         var count = 0
         for (svc in listOf("_airplay._tcp", "_raop._tcp", "_companion-link._tcp")) {
@@ -630,7 +567,7 @@ class WiredMdnsResponder(
         val group = InetAddress.getByName(MDNS_GROUP_V6)
         repeat(3) {
             if (!running.get()) return
-            sendPeriodicRa() // vc132：开局 RA，宣告 fd00::/64 on-link
+            sendPeriodicRa()
             val answerBuf = java.io.ByteArrayOutputStream(768)
             val answers = writeServiceRecords(
                 answerBuf, "_airplay._tcp", airplayInstance, txt, listOf(12, 33, 16),
@@ -670,7 +607,6 @@ class WiredMdnsResponder(
         return out.toByteArray()
     }
 
-    /** 名字记录的 owner 字段——完整写出（不压缩）。 */
     private fun writeRecordName(out: java.io.ByteArrayOutputStream, name: String) {
         writeName(out, name.trim('.').split("."))
     }
@@ -704,7 +640,6 @@ class WiredMdnsResponder(
     private fun readU16(data: ByteArray, off: Int): Int =
         data[off].toInt() and 0xff shl 8 or (data[off + 1].toInt() and 0xff)
 
-    /** 带压缩指针的名字解析；返回 (标签列表, 名字结束后的偏移)。 */
     private fun readName(data: ByteArray, start: Int): Pair<List<String>, Int>? {
         val labels = ArrayList<String>()
         var off = start

@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.hud
 
-/** Single-worker lifecycle; all vehicle writes and persistence stay off the phone thread. */
 internal class BydStandaloneSession(
     private val send: (String) -> Unit,
     private val rememberPendingClear: (Boolean) -> Unit,
@@ -18,7 +17,7 @@ internal class BydStandaloneSession(
         if (packet == null) { clear(); return }
         try {
             if (!showing) {
-                // Commit before publishing a start, so the next app launch can recover a crash.
+
                 rememberPendingClear(true)
                 showing = true
                 send(BydStandalonePackets.start())
@@ -30,7 +29,7 @@ internal class BydStandaloneSession(
                 lastSendNs = now
             }
         } catch (error: Exception) {
-            // A failed update may follow a successful start; clear before trying again.
+
             recovering = showing
             runCatching { clear() }
             throw error
@@ -41,7 +40,7 @@ internal class BydStandaloneSession(
         if (!showing) return
         recovering = true
         send(BydStandalonePackets.clear())
-        // sendBroadcast returning is dispatch success, not hardware acknowledgement.
+
         rememberPendingClear(false)
         showing = false
         recovering = false

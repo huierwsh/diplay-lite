@@ -7,12 +7,6 @@ import com.shilapi.diplay.lite.LiteLog
 import java.io.File
 import java.security.MessageDigest
 
-/**
- * vc248：安装前四道校验（硬约束 H2/H3/H4）。
- *
- * 顺序：SHA-256 完整性 → 包名 → 签名证书指纹（固定值）→ versionCode 严格大于当前 & 与发布值一致。
- * 任一不符：拒绝安装并删除 APK；提示直接进界面。
- */
 internal object ApkVerifier {
     class Result(val ok: Boolean, val message: String)
 

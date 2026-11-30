@@ -2,7 +2,6 @@ package com.shilapi.xcertplay.airplay
 
 import java.util.UUID
 
-/** Long-term Ed25519 identity of the CarPlay accessory, persisted by the caller. */
 data class AirPlayIdentity(
     val privateKey: ByteArray,
     val publicKey: ByteArray,

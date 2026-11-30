@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.hud
 
-/** Factory navigation's NEW_ICON -> instrument code mapping, verified against installed firmware. */
 internal object BydFactoryTurnCode {
     private val codes = intArrayOf(0, 0, 1, 2, 3, 5, 7, 8, 9, 11, 45, 13, 24, 46, 47, 48, 49, 14, 23, 10, 12, 15, 18, 20, 22, 16, 17, 19, 21)
     fun map(icon: Int, exit: Int): Int? {

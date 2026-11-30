@@ -7,12 +7,6 @@ import com.shilapi.xcertplay.iap2.wire.Iap2ParameterList
 import com.shilapi.xcertplay.iap2.wire.Iap2ProtocolException
 import com.shilapi.xcertplay.iap2.wire.Iap2WireCodec
 
-/**
- * Typed reader over an ordered CSM body.
- *
- * The reader does not discard unknown or repeated parameters. Callers can use the scalar helpers
- * for known fields and [raw] or [all] for forward-compatible values.
- */
 class Iap2BodyReader private constructor(
     private val parameters: Iap2ParameterList,
 ) {
@@ -185,7 +179,6 @@ class Iap2BodyReader private constructor(
 
         fun of(body: Iap2ParameterList): Iap2BodyReader = Iap2BodyReader(body)
 
-        /** Validates the endpoint name without requiring a caller-side cast or map lookup. */
         fun of(endpoint: Iap2Endpoint, frame: Iap2Frame): Iap2BodyReader {
             require(frame.messageId == endpoint.id) {
                 "Frame 0x${frame.messageId.toString(16)} is not ${endpoint.name}"

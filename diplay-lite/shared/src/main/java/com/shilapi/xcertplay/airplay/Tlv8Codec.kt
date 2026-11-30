@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-/** HomeKit/AirPlay-style TLV8 codec used by the pairing messages. */
 object Tlv8Codec {
     private const val SEPARATOR_TYPE = 0xff
     private const val MAX_FRAGMENT = 255

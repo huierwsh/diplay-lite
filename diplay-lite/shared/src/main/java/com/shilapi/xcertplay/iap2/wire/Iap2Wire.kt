@@ -3,7 +3,6 @@ package com.shilapi.xcertplay.iap2.wire
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 
-/** An iAP2 CSM body parameter: `u16 length | u16 parameterId | payload`. */
 class Iap2Parameter(id: Int, payload: ByteArray) {
     val id: Int
     private val bytes: ByteArray
@@ -17,7 +16,6 @@ class Iap2Parameter(id: Int, payload: ByteArray) {
         bytes = payload.copyOf()
     }
 
-    /** A defensive copy of the parameter payload, excluding its header. */
     val payload: ByteArray get() = bytes.copyOf()
 
     internal fun payloadView(): ByteArray = bytes
@@ -35,12 +33,6 @@ class Iap2Parameter(id: Int, payload: ByteArray) {
     }
 }
 
-/**
- * An ordered CSM parameter collection.
- *
- * A list is intentional: CSM permits repeated parameter IDs and preserves wire order. Callers
- * should use [first] or [all] rather than converting the body to a map.
- */
 class Iap2ParameterList private constructor(
     private val parameters: List<Iap2Parameter>,
 ) {
@@ -90,7 +82,6 @@ class Iap2ParameterList private constructor(
         fun of(vararg parameters: Iap2Parameter): Iap2ParameterList =
             of(parameters.asList())
 
-        /** Parses a complete body and rejects truncated headers, invalid lengths, and trailing bytes. */
         fun parse(encoded: ByteArray): Iap2ParameterList {
             val parameters = ArrayList<Iap2Parameter>()
             var offset = 0
@@ -116,7 +107,6 @@ class Iap2ParameterList private constructor(
     }
 }
 
-/** One decoded iAP2 Control Session Message (CSM). */
 class Iap2Frame(messageId: Int, payload: ByteArray) {
     val messageId: Int
     private val body: ByteArray
@@ -130,12 +120,10 @@ class Iap2Frame(messageId: Int, payload: ByteArray) {
         body = payload.copyOf()
     }
 
-    /** A defensive copy of the body, excluding the CSM header. */
     val payload: ByteArray get() = body.copyOf()
 
     fun body(): Iap2ParameterList = Iap2ParameterList.parse(body)
 
-    /** A defensive copy of this frame's complete six-byte-header CSM encoding. */
     fun encodedFrame(): ByteArray = Iap2CsmFramer.encodeFrame(messageId, body)
 
     override fun equals(other: Any?): Boolean =
@@ -147,5 +135,4 @@ class Iap2Frame(messageId: Int, payload: ByteArray) {
         "Iap2Frame(messageId=0x${messageId.toString(16).padStart(4, '0')}, payload=${body.size} bytes)"
 }
 
-/** A malformed, incomplete, or otherwise invalid iAP2 CSM value. */
 open class Iap2ProtocolException(message: String, cause: Throwable? = null) : IOException(message, cause)

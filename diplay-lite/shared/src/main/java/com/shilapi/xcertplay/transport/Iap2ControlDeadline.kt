@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.transport
 
-/** An unlimited drive still has a bounded authentication handshake and bounded I/O polls. */
 internal class Iap2ControlDeadline(
     private val timeoutMillis: Long,
     private val clockNanos: () -> Long = System::nanoTime,

@@ -33,11 +33,6 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.TimeUnit
 
-/**
- * Android rendering backend for the CarPlay media engine. Video frames are
- * decoded with MediaCodec onto a Surface; audio streams are decoded to PCM and
- * played through AudioTrack. Call [close] when the session tears down.
- */
 class AndroidMediaSink(
     surface: Surface? = null,
     private val videoWidth: Int = 1280,
@@ -46,120 +41,44 @@ class AndroidMediaSink(
     private val advancedAudioChannelMapping: Boolean = false,
     onScreenStreamActiveChanged: ((Int, Boolean) -> Unit)? = null,
     private val mediaBufferMillis: Int = MediaAudioBuffer.DEFAULT_MILLIS,
-    /**
-     * vc156（移植自上游 0.2.21 BufferedAudioStream 预缓冲语义）：媒体流预缓冲开关。
-     * true 时媒体（音乐）流的起播/复播水位抬到约 1s（PREBUFFER_LEAD_MILLIS，上游
-     * LEAD_MILLIS），让 AudioTrack 队列天然吸收 ≤1s 的 Wi-Fi 断流；关闭则维持
-     * [mediaBufferMillis] 原阈值（起播更快）。仅 media 生效，通话/Siri 等低延迟流不受影响。
-     */
+
     private val audioPrebufferEnabled: Boolean = true,
     private val onAudioDiagnostic: (String) -> Unit = {},
-    /**
-     * M6c：CarPlay 电话流（[AudioChannel.PHONE]）出现/消失时回调 true/false。
-     * 只用来通知"通话音频正在播/已停"，具体走听筒还是扬声器由 App 侧（AudioManager）决定——
-     * sink 不持 Context，也不该知道设备路由策略。
-     */
+
     private val onPhoneChannelActive: ((Boolean) -> Unit)? = null,
-    /**
-     * M6d：导航播报时把音乐压低到的百分比（30~70；>=100 视为不压低）。
-     * 用取值函数而不是常量，这样 App 改设置后下一次播报就能生效，无需重建 sink。
-     */
+
     private val navigationDuckPercent: () -> Int = { 100 },
-    /**
-     * M6x（参考 fork 0.2.7 音频路由）：媒体/导航音频的传统 stream type 覆盖。
-     * 0=自动 usage 路由（默认，行为不变）；1~20=旧 AudioTrack 构造的 streamType
-     * （车机音频流编号，ROM 拒绝时自动回退 usage 构建）。通话流不受此控制。
-     */
+
     private val mediaStreamOverride: Int = 0,
     private val navStreamOverride: Int = 0,
-    /**
-     * 1.0.16（P0-1，3e 无声修复）：「通话声音走扬声器」勾选时，telephony 下行 track
-     * 直接按 USAGE_MEDIA（STREAM_MUSIC）路由，绕开华为等 ROM 上「无真实蜂窝通话时
-     * VOICE_COMMUNICATION+IN_COMMUNICATION 的 DSP 路径静默」问题。取值函数——
-     * 每次建流现读，改设置后下一条 telephony 流即生效（iPhone 通话中会重建流）。
-     */
+
     private val callsRoutedToMedia: () -> Boolean = { false },
-    /**
-     * 1.1.2（EU5 双向无声）：Siri/助手语音走媒体通道开关。ASSISTANT（speechrecognition）
-     * 与 NAVIGATION（type=101 default）usage 在 PATEO 等老 HAL 上静音——勾选后改按
-     * USAGE_MEDIA 路由（媒体音量，已实测出声）。取值函数——每次建流现读，改设置即生效。
-     */
+
     private val voiceRoutedToMedia: () -> Boolean = { false },
-    /**
-     * 1.0.11（FE-6 拉伸）：解码器实际输出尺寸回调（crop 优先于 KEY_WIDTH/HEIGHT）。
-     * iPhone 实际编码尺寸可能与声明的流尺寸不一致（如超宽屏 + 高缩放被编码器封顶），
-     * UI 层据此把 SurfaceView 等比适配，避免硬拉伸变形。
-     */
+
     private val onVideoOutputSizeChanged: ((Int, Int) -> Unit)? = null,
-    /**
-     * 1.1.4（EU5 电话无收音排查）：麦克风上行启动全败时的音频系统现场快照
-     * （audio mode / SCO / A2DP 状态等），由持有 Context 的上层注入。sink 不持
-     * Context，故用取值回调；空串表示上层未提供。
-     */
+
     private val microphoneSystemSnapshot: () -> String = { "" },
-    /**
-     * vc253（出画后掉帧取证）：Wi-Fi 侧只读快照（RSSI / link speed 等 WifiManager 可取项），
-     * 由持 Context 的上层注入。仅在首帧后 60s 内并入 video stats 行，用于区分「编码侧降档」
-     * 与「射频侧丢包」；空串表示没有采样源，日志格式与历史版本一致。
-     */
+
     private val networkDiagnostics: () -> String = { "" },
-    /**
-     * 1.1.5/e5t1(vc85)：麦克风静音位检查/自动恢复，由持 Context 的上层注入（返回描述串
-     * 落诊断）。EU5 QG DSP 仲裁链可能在 Android 层留 mute 位，App 层可检测并解除；
-     * 未注入时跳过，其他平台零行为变化。
-     */
+
     private val microphoneMuteRestore: (() -> String)? = null,
-    /**
-     * vc197：root 直采语音源（兜底）。FE6 上 AudioRecord 这条路已被 13 档矩阵穷尽——
-     * 能读的全零、源 6 全阻塞，而车机自带语音助手正常收音 ⇒ 静音是 AudioFlinger 给
-     * 第三方 record track 加的填充。直读 ALSA 采集节点可绕开该层，代价是必须 root。
-     * 由持 Context 的上层注入（需解压随包二进制 + su 提权）；未注入时零行为变化。
-     */
+
     private val rootMicSource: RootMicSource? = null,
-    /**
-     * vc197：实验性 FE6 语音兜底总开关（默认关）。开启后上行改为「采集/发送解耦 +
-     * 静音保活 + root 直采」，关闭时发送路径与历史版本完全一致。
-     */
+
     private val keepAliveUplink: Boolean = false,
-    /**
-     * vc238：麦克风收音增益（dB，0=关闭）。取值回调——每次上行建流现读，设置页调整后
-     * 下一次发声即生效（无需重连）。未注入时恒 0，与历史版本逐字节一致。
-     */
+
     private val microphoneGainDb: () -> Int = { 0 },
-    /**
-     * 1.1.4（ECARX 媒体中心冒充桥）：CarPlay 媒体流（audioType=media）首包到达时
-     * 触发，上层据此通知 EcarxMediaCenterBridge 显式抢占 ONLINE 音源。电话/导航/
-     * Siri 流不触发。
-     */
+
     private val onMediaPlaybackStarted: (() -> Unit)? = null,
-    /**
-     * 1.1.6(vc76)：媒体断供看门狗——主屏视频（type=110）建过流且静默超过
-     * [MEDIA_STALL_SILENCE_NS] 时回调一次（恢复收流自动复位）。
-     * 形态 A 僵尸会话对策：iPhone 野蛮退出 CarPlay 不发 teardown（8815 整夜实测：
-     * CarPlay UI 已退、BT iAP2 心跳还活、RTSP 会话挂 ended=false 傻等 4 分钟+）。
-     * vc290：判据只看视频。用户在 iPhone 上手动切走音频（TEARDOWN type=102、视频仍在线）
-     * 是合法状态，旧「音视频双静默」会把它当僵尸整代拆掉（C8815 14:00 实测每分钟断一次）。
-     */
+
     private val onMediaStall: (() -> Unit)? = null,
-    /**
-     * vc236（VID-234-01 / A2）：视频渲染改 VSYNC 节拍。false=现状（16ms 时间门控，默认）；
-     * true=每个显示刷新周期最多上屏一帧，避免早到帧被时间门控整帧丢弃。
-     * 重连（重建 sink）后生效。
-     */
+
     private val videoVsyncPacing: Boolean = false,
-    /**
-     * vc237（VID-234-01 / A1）：待渲帧不合并。false=现状（与 vc236 等价：后到帧释放旧
-     * pending 帧并计入 superseded）；true=按到达顺序保留待渲帧，每个 VSYNC 序号上屏一帧，
-     * 允许积压（靠既有 backlog/stalled 兜底）。默认 false；重连（重建 sink）后生效。
-     */
+
     private val videoNoCoalesce: Boolean = false,
 ) : MediaSink {
-    /**
-     * vc236：VSYNC 节拍器。Choreographer 自 API16 起可用；独立 HandlerThread 上持续
-     * postFrameCallback，对外只暴露「VSYNC 序号」。只用到 API16 的 `getInstance()` 与
-     * `postFrameCallback(FrameCallback)`，不碰 API21+ 重载；启动失败时 seq 保持 0，
-     * 调用方自动回落 16ms 时间门控（安全路径）。
-     */
+
     private class VsyncPacer {
         private val thread = HandlerThread("carplay-vsync")
         private val handler: Handler
@@ -185,7 +104,7 @@ class AndroidMediaSink(
         }
 
         fun close() {
-            // quit()（API1）而非 quitSafely（API18）：minSdk 16 硬约束。
+
             runCatching { thread.quit() }
         }
     }
@@ -194,7 +113,7 @@ class AndroidMediaSink(
         Log.i("xcertplay-usb", "video vsync pacing: enabled")
         VsyncPacer()
     } else null
-    // vc237（A1）：待渲帧不合并模式的启动打点（与 A2 开关独立；便于日志判定三组对照）。
+
     init {
         if (videoNoCoalesce) Log.i("xcertplay-usb", "video no-coalesce: enabled")
     }
@@ -205,20 +124,11 @@ class AndroidMediaSink(
     private val surfaces = ConcurrentHashMap<Int, Surface>()
     private val videoDecoders = ConcurrentHashMap<Int, VideoDecoder>()
     private val audioRenderers = ConcurrentHashMap<Int, AudioRenderer>()
-    /**
-     * M6i：本会话"建过流的 `<type>/<audioType>`"汇总。
-     * 起因：T43/T44 都没等到 `通话声音路由 …`，无法判断是"没打电话"还是"压根没建 telephony 流"——
-     * 有这行汇总就能一眼看出本机到底建了哪些 audioType（如 `110/video` 不算，音频形如 `102/media`）。
-     */
+
     private val audioStreamTypes =
         java.util.Collections.synchronizedSet(java.util.LinkedHashSet<String>())
     private val microphoneUplinks = ConcurrentHashMap<Int, MicrophoneUplink>()
-    /**
-     * 1.1.4（EU5 电话无收音）：上行启动失败后的延时重试。失败时 iPhone 已收到 SETUP 200
-     * 且不再重发，一锤定音=整通电话静音；而通话建立期 HAL 输入可能被短暂占用（EU5 疑点 B）。
-     * 重试节奏：800ms / 2s 各一次（重建 uplink 全矩阵再试），STOP/新一轮 SETUP 时取消。
-     * 独立调度器，不与视频恢复共用线程（recoveryExecutor 无 schedule 能力）。
-     */
+
     private val microphoneRetryExecutor =
         java.util.concurrent.Executors.newSingleThreadScheduledExecutor { task ->
             Thread(task, "carplay-mic-retry").apply { isDaemon = true }
@@ -232,17 +142,9 @@ class AndroidMediaSink(
     private val recoveryExecutor = Executors.newSingleThreadExecutor { task ->
         Thread(task, "carplay-video-recovery").apply { isDaemon = true }
     }
-    // 1.1.6(vc76)：媒体断供监视线程。5s 一查；判据 = 主屏视频建过流、且静默超阈值
-    // → 一次性回调 onMediaStall（收流恢复即复位，允许下次再判）。
+
     private val mediaStallLatch = AtomicBoolean(false)
-    // vc285：断供判据的最后收包时刻独立留存。TEARDOWN 会先删 decoder
-    // （videoDecoders.remove），旧判据 `videoDecoders[110] ?: continue` 一旦命中删除就
-    // 永久失明——C8815 11:30 实测：流被 TEARDOWN、视频随后静默、控制面走「降级不拆栈」
-    // 把自愈交给本看门狗，结果无人回收，界面卡在「连接已断开」。
-    // vc290：判据从「音视频双静默」收窄为「只看视频」。C8815 14:00 实测：用户在 iPhone
-    // 上手动切走音频（TEARDOWN types=[102]，视频仍 110 在线），音频合法停供，双静默判据
-    // 20s 后把好会话当僵尸拆掉，形成「每分钟断一次、10 秒又回来」。音频是否出声由用户
-    // 决定，不能作为会话死活的凭据；屏幕流才是无线 CarPlay 的命脉。
+
     @Volatile private var mediaStallVideoLastNs = 0L
     @Volatile private var mediaStallVideoSeen = false
     private val mediaStallMonitor = Thread({
@@ -260,7 +162,7 @@ class AndroidMediaSink(
                 mediaStallVideoSeen = true
                 mediaStallVideoLastNs = videoLastNs
             } else if (!mediaStallVideoSeen) {
-                continue // 本代从未建过主屏视频流（纯音频场景不判死）
+                continue
             }
             val now = System.nanoTime()
             val videoSilent = now - mediaStallVideoLastNs > MEDIA_STALL_SILENCE_NS
@@ -280,12 +182,7 @@ class AndroidMediaSink(
     }, "carplay-media-stall").apply { isDaemon = true; start() }
 
     private companion object {
-        // 1.1.6(vc76)：媒体断供看门狗参数。vc290：只判视频，音频停供是用户可手动制造的合法状态。
-        // vc292 实测（C8815 14:34~14:36，音频已切出、画面正常）：静止页面下统计行间隔
-        // 就是零视频包时长，实测出现过 35s、58s 两段——iOS 在画面静止时合法地可以近
-        // 一分钟不发视频包，90s 只留 55% 余量太薄（换壁纸/多点几次就踩线）。
-        // vc293（待出包）：放宽到 300s。正常退出都有 iAP2 link ended / RTSP session ended
-        // 两条立即重连路径，本看门狗只是「对端无声消失」的最后兜底，慢 5 分钟可接受。
+
         const val MEDIA_VIDEO_PAYLOAD_TYPE = 110
         const val MEDIA_STALL_SILENCE_NS = 300_000_000_000L
     }
@@ -357,7 +254,6 @@ class AndroidMediaSink(
         if (format.audioType == "media") onMediaPlaybackStarted?.invoke()
     }
 
-    /** 新出现的 audioType 才打一行汇总，避免刷屏。 */
     private fun noteAudioStreamType(type: Int, audioType: String) {
         if (!audioStreamTypes.add("$type/$audioType")) return
         val summary = synchronized(audioStreamTypes) { audioStreamTypes.joinToString(",") }
@@ -373,14 +269,13 @@ class AndroidMediaSink(
     }
 
     override fun onMicrophoneStarted(type: Int, config: MicrophoneConfig) {
-        // iPhone 新一轮 onStarted：作废未决重试（参数以最新 SETUP 为准）。
+
         cancelMicrophoneRetries(type)
         startMicrophoneUplink(type, config, retriesLeft = 2)
     }
 
-    /** 1.1.4：上行启动 + 失败延时重试（800ms→2s），重试时全新建 uplink 走完整兜底矩阵。 */
     private fun startMicrophoneUplink(type: Int, config: MicrophoneConfig, retriesLeft: Int) {
-        // API16 适配：ConcurrentHashMap.computeIfAbsent 是 API 24+，改两段式 get + putIfAbsent。
+
         var uplink = microphoneUplinks[type]
         if (uplink == null) {
             val created = MicrophoneUplink(
@@ -407,9 +302,7 @@ class AndroidMediaSink(
             return
         }
         val delay = if (retriesLeft == 2) 800L else 2000L
-        // vc201：cancel(false) 拦不住 in-flight 任务体——已作废的延迟任务若已起跑，
-        // 仍会执行 startMicrophoneUplink 造成孤儿 uplink（一路跑到 sink.close() 才被收）。
-        // 起跑时从未决列表摘除自己：不在列表 / 已被取消 = 已被 STOP/新 SETUP 作废，直接退出。
+
         val selfRef = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.ScheduledFuture<*>?>()
         val future = microphoneRetryExecutor.schedule({
             val pending = microphoneRetryFutures[type]
@@ -423,7 +316,6 @@ class AndroidMediaSink(
         microphoneRetryFutures.getOrPut(type) { mutableListOf() }.add(future)
     }
 
-    /** 取消某流未决的上行重试（onMicrophoneStopped / 新 onStarted / 成功时调用）。 */
     private fun cancelMicrophoneRetries(type: Int) {
         microphoneRetryFutures.remove(type)?.forEach { it.cancel(false) }
     }
@@ -441,7 +333,7 @@ class AndroidMediaSink(
         }
         videoDecoders.values.forEach(VideoDecoder::close)
         videoDecoders.clear()
-        // vc236（A2）：会话结束停掉 VSYNC 节拍线程（未开启时为空操作）。
+
         vsyncPacer?.close()
         videoRecoveryHandlers.clear()
         videoDiagnosticHandlers.clear()
@@ -452,17 +344,12 @@ class AndroidMediaSink(
         microphoneUplinks.clear()
         microphoneRetryFutures.clear()
         microphoneRetryExecutor.shutdownNow()
-        // vc173：mediaStallMonitor 是 `while(true)` 线程，**仅靠 InterruptedException 退出**，
-        // 而 close() 此前从未 interrupt 它 ⇒ 每次重连新建一个 sink 就泄漏一个常驻线程，
-        // 且该线程通过闭包持有 audioRenderers/videoDecoders 等 ⇒ **整个 sink 对象图都释放不掉**，
-        // 泄漏实例还会继续 5s 周期自杀轮询（判据引用的 renderer 已 close，行为不可预期）。
-        // 修法：close() 中 interrupt（线程在 sleep 处立即响应；不在 sleep 时中断标志也保证
-        // 下一轮 sleep 立刻抛出并退出）。对已结束的线程 interrupt 是空操作，可重复调用。
+
         runCatching { mediaStallMonitor.interrupt() }
     }
 
     private fun videoDecoder(type: Int): VideoDecoder {
-        // API16 适配：ConcurrentHashMap.computeIfAbsent 是 API 24+，改两段式 get + putIfAbsent。
+
         val existing = videoDecoders[type]
         if (existing != null) return existing
         val created = VideoDecoder(
@@ -474,20 +361,16 @@ class AndroidMediaSink(
             requestKeyFrame = { requestVideoRecovery(type) },
             report = { videoDiagnosticHandlers[type]?.invoke(it) },
             onOutputSizeChanged = onVideoOutputSizeChanged,
-            // vc236（A2）：VSYNC 序号提供者。0 = 开关关闭或 pacer 未就绪 → 解码器回落 16ms 门控。
+
             vsyncPacingSeq = { vsyncPacer?.seq ?: 0L },
-            // vc237（A1）：待渲帧不合并（默认关；关时逐字节等价于 vc236 的合并策略）。
+
             noCoalesce = videoNoCoalesce,
-            // vc253：首帧后 60s 内的 Wi-Fi 侧只读采样（与 video stats 同一行）。
+
             networkDiagnostics = networkDiagnostics,
         )
         return videoDecoders.putIfAbsent(type, created) ?: created
     }
 
-    // vc178：原为方法级 @Synchronized —— 而它在**每个音频包**的提交路径上被调用（约 47 次/秒，
-    // 每条音频流一次），每次都要抢整 sink 的监视器，与 close()/videoDecoder() 等共用同一把锁。
-    // 改为：命中路径无锁（audioRenderers 本身是 ConcurrentHashMap，读天然安全）；
-    // 只有"格式变了要重建"才进 synchronized 并双检，原子性不变。
     private fun audioRenderer(type: Int, format: AudioFormat): AudioRenderer {
         val existing = audioRenderers[type]
         if (existing?.format == format) return existing
@@ -503,28 +386,22 @@ class AndroidMediaSink(
             format,
             advancedAudioChannelMapping,
             mediaBufferMillis,
-            // vc156：预缓冲开关随流建轨时快照（与 mediaBufferMillis 同节奏，重连生效）。
+
             audioPrebufferEnabled,
             onAudioDiagnostic,
             ::onRendererChannelState,
             mediaStreamOverride,
             navStreamOverride,
-            // 1.0.16（P0-1）：建流瞬间现读「通话声音走扬声器」，命中则通话下行按 MEDIA 路由。
+
             callsRoutedToMedia(),
-            // 1.1.2：建流瞬间现读「Siri/语音提示走媒体音量」，命中则 ASSISTANT/NAVIGATION 按 MEDIA 路由。
+
             voiceRoutedToMedia(),
         ).also { audioRenderers[type] = it }
     }
 
-    // ---------- M6d：导航压低音乐 ----------
-
     private val duckLock = Any()
     @Volatile private var navigationActive = false
 
-    /**
-     * 某条音频流的"通道活跃/结束"通知（由 AudioRenderer 在建/销毁输出轨时回调）。
-     * PHONE 交给 App 决定听筒/扬声器；NAVIGATION 与 MEDIA 用来做 duck。
-     */
     private fun onRendererChannelState(channel: AudioChannel?, active: Boolean) {
         when (channel) {
             AudioChannel.PHONE -> onPhoneChannelActive?.invoke(active)
@@ -543,7 +420,6 @@ class AndroidMediaSink(
         }
     }
 
-    /** 只在导航活跃时压低 MEDIA 轨（导航自身不受影响）。 */
     private fun applyDuckLocked() {
         val factor = if (navigationActive) {
             (navigationDuckPercent().coerceIn(0, 100)) / 100f
@@ -556,7 +432,6 @@ class AndroidMediaSink(
     }
 }
 
-/** Serial MediaCodec video decoder: one worker owns configure and frame feeding. */
 private class VideoDecoder(
     streamType: Int,
     surface: Surface?,
@@ -566,11 +441,11 @@ private class VideoDecoder(
     private val requestKeyFrame: () -> Unit,
     private val report: (String) -> Unit,
     private val onOutputSizeChanged: ((Int, Int) -> Unit)? = null,
-    /** vc236（A2）：当前 VSYNC 序号（0=未启用/未就绪，回落 16ms 时间门控）。 */
+
     private val vsyncPacingSeq: () -> Long = { 0L },
-    /** vc237（A1）：待渲帧不合并（true 时按 VSYNC 逐帧上屏，允许积压）。 */
+
     private val noCoalesce: Boolean = false,
-    /** vc253：Wi-Fi 侧只读快照（首帧后 60s 内并入 video stats 行）。 */
+
     private val networkDiagnostics: () -> String = { "" },
 ) : Closeable {
     private val queue = VideoDecodeQueue()
@@ -581,61 +456,46 @@ private class VideoDecoder(
     private var renderedFrameLogged = false
     private var submittedFrameLogged = false
     private var duplicateConfigLogged = false
-    // M6e：解码器清单只打一次（确认本机有哪些解码器、软解开关到底有没有生效）。
+
     private var decoderInventoryLogged = false
-    // M6j：解码失败的**首个**异常要带 message + 堆栈落盘（T44 只打了类名，等于没有证据）。
+
     private val decoderErrorDetailLogged = AtomicBoolean(false)
-    /**
-     * M6j：软解在本机试过并失败了。T44 实测：C8815 上 `OMX.google.h264.decoder` 能创建、
-     * 能 configure/start，但**每一帧都抛异常**（`decoder error IllegalStateException`、`shown=0.0fps`）
-     * ⇒ 勾了"强制软解"反而永久无画面。这里记住失败，之后自动回落默认硬解，并明确提示。
-     */
+
     @Volatile private var softwareDecoderDisabled = false
-    // M6j：软解探测日志只打一次（T44 里它每帧刷一次，45 条把日志淹了）。
+
     private var softwareProbeLogged = false
+
+    private var lastDecoderName: String? = null
     private val referenceChain = VideoReferenceChain()
-    // 1.1.3（绿线修复②）：恢复/重建/surface 重接后抑制渲染，直到下一个 IDR 真正喂进解码器，
-    // 挡掉厂商 OMX flush 后吐出的残留脏缓冲（8815 短暂绿线的另一来源）。
+
     @Volatile private var renderHold = true
-    // vc277（TS7 切桌面回来花屏·二次定案）：SPRD OMX 输出缓冲**不打** BUFFER_FLAG_KEY_FRAME
-    //（vc276 实测：hold 只能靠 1.5s 兜底解除，解除瞬间把 IDR 之前的 P 帧放上屏 = 花屏）。
-    // 改为「抑制期只让 IDR 进解码器」：P 帧直接丢弃、不进 codec，输出队列因此不可能残留脏帧，
-    // IDR 入队即可安全解除抑制。不依赖任何厂商输出标志。
+
     @Volatile private var renderHoldSinceNs = System.nanoTime()
-    /** vc277：抑制期被丢弃的非 IDR 帧计数（仅诊断，解除时随日志输出）。 */
+
     private var holdSkippedFrames = 0
-    // 1.1.3（绿线修复③·渲染节奏限流）：render-latest 只在单次 drain 内去重，burst 时解码线程
-    // 每个 feed 调一次 drain、每次渲一帧，渲染速率仍跟着解码速度走（弱机瞬间 60~100fps），
-    // 8815 实测绿线仍在。加最小渲染间隔（≈一帧显示周期）：间隔内的帧跳过不上屏，
-    // 静态画面由 Surface 保留上一帧显示。仅解码线程访问，无需 volatile。
+
     private var lastRenderRequestNs = 0L
-    // vc236（A2）：上一次上屏时的 VSYNC 序号（仅解码线程访问）。
+
     private var lastRenderVsyncSeq = 0L
-    // vc237（A1）：待渲输出缓冲队列（仅在 noCoalesce=true 时使用；仅解码线程访问）。
-    // 关开关时完全不走这里，合并行为与 vc236 一致。队列长度天然受解码器输出缓冲个数限制。
-    // vc239（VID-234-03）：元素带出队时刻，供统计「入队→上屏」最大耗时（纯观测，不影响出队顺序）。
+
     private class PendingOutput(val index: Int, val enqueuedNs: Long)
     private val pendingOutputs = java.util.ArrayDeque<PendingOutput>()
-    // vc280（#13）：输入帧入队时刻 FIFO（仅解码线程访问），与输出一一配对算单帧解码耗时。
+
     private val inputSubmitNs = java.util.ArrayDeque<Long>()
-    // M6k：最近一次喂入的帧是不是随机访问帧（IDR）。解码失败时落盘，用于判读"是否从 P 帧续解"。
+
     @Volatile private var lastFrameKeyFrame = true
-    // 1.0.29（AC8227 倒车闪屏）：恢复看门狗计数——关键帧连发无渲染 = control 通道疑似死亡。
+
     private var keyframeRequestsWithoutRender = 0
     private var keyframeStallReported = false
     private var lastKeyFrameRequestNs = 0L
-    // vc150（T3 来电假死定案）：iPhone 来电/通话/Siri 会重建视频流但只发 P 帧不补参数集，
-    // 解码器停在旧流状态 → rx 满帧到达但 shown=0 永久定格（19:08 来电实测卡 3 分钟）。
-    // 现有关键帧 flush 只在积压（backlog）时触发，本场景 backlog=0 恰好绕过恢复条件。
-    // 假死判据：曾渲出过帧（排除冷启动首解期）+ 流在来（3s 内有收帧）+ 不在恢复流程
-    // （renderHold=false）+ 持续 3s 零渲染 → 走 recover(flush)+请求关键帧，10s 限频防抖。
+
     private var lastRenderNanos = 0L
     private var lastStallRecoveryNanos = 0L
-    // vc300：render stall 诊断日志节流（恢复节奏不变，仅日志每 60s 一条）。
+
     private var lastStallReportNanos = 0L
-    // vc253（出画后掉帧取证）：首帧上屏时刻——之后 60s 内的 video stats 行附 Wi-Fi 侧采样。
+
     private var firstRenderNanos = 0L
-    // The main screen keeps the historical log format; other screens are labelled.
+
     private val stats = VideoStats(if (streamType == 110) "" else " stream=$streamType")
     private val thread = Thread(::run, "carplay-video").apply { isDaemon = true; start() }
 
@@ -649,7 +509,6 @@ private class VideoDecoder(
         queue.offer(VideoJob.Frame(nalus))
     }
 
-    /** 1.1.6(vc76)：最近一次收帧时刻（媒体断供看门狗判「视频面死亡」用）。 */
     fun lastArrivalNanos(): Long = stats.lastArrivalNanos()
 
     fun setSurface(surface: Surface?) {
@@ -662,9 +521,7 @@ private class VideoDecoder(
     }
 
     private fun run() {
-        // M6v：视频解码线程抬到 nice -8（THREAD_PRIORITY_URGENT_DISPLAY，即 URGENT_AUDIO 附近的解码档）：
-        // 高于系统默认(0)/后台，仍低于音频写轨(-16)与收包(-19)，保证弱机上「收包 > 音频 > 视频」的调度次序；
-        // 部分 ROM 拒绝该调用，拒绝就记一行继续。
+
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
         } catch (error: Throwable) {
@@ -678,8 +535,7 @@ private class VideoDecoder(
                         is VideoJob.Config -> configureDecoder(job)
                         is VideoJob.Frame -> {
                             if (System.nanoTime() - job.receivedNs > MAX_FRAME_AGE_NS) {
-                                // M6f：积压只是"我们落后了"，解码器没坏 —— 丢过时帧 + 要关键帧即可，
-                                // 不再重降解码器（重配要走厂商 OMX，还得再等关键帧，纯属白花时间）。
+
                                 stats.onBacklog()
                                 queue.discardFrames()
                                 recover(
@@ -689,7 +545,7 @@ private class VideoDecoder(
                             } else feed(job.nalus)
                         }
                         is VideoJob.SurfaceChanged -> changeSurface(job.surface)
-                        // 队列溢出同样是"落后"，不是解码器故障。
+
                         is VideoJob.Resync -> recover("video queue overflow", rebuildDecoder = false)
                         null -> Unit
                     }
@@ -706,9 +562,7 @@ private class VideoDecoder(
                     beginRenderHold("decoder error")
                     requestKeyFrameIfDue()
                 } catch (error: Throwable) {
-                    // 码率/帧长突变时可能抛 Error（OutOfMemoryError 等），catch(Exception) 兜不住，
-                    // 逃出 run() 即线程死亡 → 进程被杀（用户反馈"视频流突然变大就闪退"）。
-                    // 这里按普通解码失败处理：释放解码器、等下一个关键帧，保住进程。
+
                     if (running) Log.e(TAG, "video decoder job crashed: ${job?.javaClass?.simpleName} | ${error.boundedTrace()}")
                     if (running) report(errorReport("decoder crashed", error))
                     fallBackFromSoftwareDecoder(error)
@@ -719,21 +573,12 @@ private class VideoDecoder(
                 }
             }
         } catch (_: InterruptedException) {
-            // Worker shut down.
+
         } finally {
             releaseDecoder()
         }
     }
 
-    /**
-     * vc150（T3 来电假死定案）：静默渲染看门狗——rx 满帧到达但持续零渲染。
-     * iPhone 来电/通话/Siri 重建视频流后只发 P 帧不补参数集，解码器停在旧流状态，
-     * 帧进得来（无积压、解码器不报错）但一帧都解不出 → shown=0 永久定格，
-     * 且积压路径（backlog flush）与断供看门狗（视频静默）均不覆盖本场景。
-     * 判据全部满足才触发：曾渲出过帧（排除冷启动首解期）+ 3s 内有收帧（流活着）
-     * + 不在恢复流程（renderHold=false）+ 距上次渲染超 3s。恢复走既有
-     * recover(flush) → referenceChain.needsKeyFrame → 请求关键帧路径，10s 限频防抖。
-     */
     private fun maybeRecoverRenderStall() {
         if (lastRenderNanos == 0L || renderHold || outputSurface == null || lastConfig == null) return
         val now = System.nanoTime()
@@ -742,8 +587,7 @@ private class VideoDecoder(
         val lastArrival = stats.lastArrivalNanos()
         if (lastArrival == 0L || now - lastArrival > RENDER_STALL_THRESHOLD_NS) return
         lastStallRecoveryNanos = now
-        // vc300：恢复仍按 10s 节奏跑，但这条诊断日志每 60s 最多一条——持续 stall 时
-        // 此前每 10s 刷一次，长会话把日志文件写满、也掩盖真正的一次性事件。
+
         if (lastStallReportNanos == 0L ||
             now - lastStallReportNanos >= RENDER_STALL_REPORT_INTERVAL_NS
         ) {
@@ -753,10 +597,6 @@ private class VideoDecoder(
         recover("video render stall (frames arriving, none rendered)", rebuildDecoder = false)
     }
 
-    /**
-     * vc276：进入渲染抑制（等干净 IDR）。记录置位时刻与「IDR 已入队」标记，
-     * 供关键帧输出解除与超时兜底使用。
-     */
     private fun beginRenderHold(reason: String) {
         renderHold = true
         renderHoldSinceNs = System.nanoTime()
@@ -764,7 +604,6 @@ private class VideoDecoder(
         Log.i(TAG, "video render hold begin: $reason")
     }
 
-    /** vc276：解除渲染抑制。幂等；每次解除落一行，便于对齐「花屏/黑屏窗口」。 */
     private fun releaseRenderHold(reason: String) {
         if (!renderHold) return
         renderHold = false
@@ -772,10 +611,6 @@ private class VideoDecoder(
         report("render hold released: $reason")
     }
 
-    /**
-     * vc277：兜底。抑制期只放 IDR 进解码器，若迟迟等不到 IDR（iPhone 忽略关键帧请求、
-     * 或 GOP 很长）就不能一直黑屏——超时后退回「按普通帧续解」的旧行为并明确记日志。
-     */
     private fun maybeReleaseStaleRenderHold() {
         if (!renderHold) return
         val since = renderHoldSinceNs
@@ -829,17 +664,21 @@ private class VideoDecoder(
                 pps.takeIf { it.isNotEmpty() }?.let { START_CODE + it },
             )
         }
-        // Some vendor hardware decoders (e.g. MediaTek/Mali) reject the tuned parameters
-        // with BAD_VALUE. Fall back to a minimal format on the default hardware decoder path;
-        // createDecoder already selects a software decoder when preferSoftwareHevcDecoder.
+
         val attempts = listOf(
             DecoderAttempt(tuned = true),
             DecoderAttempt(tuned = false),
         )
         var next: MediaCodec? = null
+        var chosenName: String? = null
+        var chosenSrc: String? = null
         for (attempt in attempts) {
             next = tryConfigure(mime, csd, surface, attempt)
-            if (next != null) break
+            if (next != null) {
+                chosenName = attempt.name
+                chosenSrc = attempt.nameSrc
+                break
+            }
         }
         if (next == null) {
             report("decoder configuration failed mime=$mime size=${width}x$height")
@@ -848,19 +687,28 @@ private class VideoDecoder(
         renderedFrameLogged = false
         submittedFrameLogged = false
         if (next != null) {
-            report("decoder=${codecName(next)} mime=$mime size=${width}x$height")
+
+            val name = chosenName ?: codecName(next)
+            val src = chosenSrc ?: "none"
+            lastDecoderName = chosenName
+            report("decoder=$name decoderSrc=$src mime=$mime size=${width}x$height")
             Log.i(
                 TAG,
-                "video decoder configured name=${codecName(next)} mime=$mime size=${width}x$height",
+                "video decoder configured name=$name src=$src mime=$mime size=${width}x$height",
             )
         }
     }
 
-    private data class DecoderAttempt(val tuned: Boolean)
+    private data class DecoderAttempt(
+        val tuned: Boolean,
+        var name: String? = null,
+        var nameSrc: String? = null,
+    )
 
     private fun buildFormat(mime: String, csd: List<ByteArray>, tuned: Boolean): MediaFormat =
         MediaFormat.createVideoFormat(mime, width, height).apply {
-            if (tuned) {
+
+            if (tuned && Build.VERSION.SDK_INT > 22) {
                 setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, MAX_INPUT_SIZE)
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
             }
@@ -876,7 +724,7 @@ private class VideoDecoder(
         var candidate: MediaCodec? = null
         return try {
             val format = buildFormat(mime, csd, attempt.tuned)
-            val codec = createDecoder(mime)
+            val codec = createDecoder(mime, attempt)
             candidate = codec
             if (attempt.tuned && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                 codec.codecInfo.getCapabilitiesForType(mime).isFeatureSupported("low-latency")) {
@@ -896,30 +744,25 @@ private class VideoDecoder(
         }
     }
 
-    private fun createDecoder(mime: String): MediaCodec {
-        // Old head units (Android 5-9) often ship broken vendor decoders: green frames,
-        // ~300 ms/frame stalls and endless keyframe recovery. Prefer a stock software
-        // decoder for both AVC and HEVC when the user opts in. API < 29 has no
-        // MediaCodecInfo.isSoftwareOnly(), so fall back to name prefixes there.
+    private fun createDecoder(mime: String, attempt: DecoderAttempt): MediaCodec {
+
         if (preferSoftwareHevcDecoder && !softwareDecoderDisabled) {
-            // API16 适配：MediaCodecList(REGULAR_CODECS).codecInfos 是 API 21+；
-            // 低版本既无该常量也无 isEncoder/supportedTypes，无法按 mime 筛软解，
-            // 直接跳过优化分支，交由 createDecoderByType 兜底。
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 val software = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.firstOrNull {
                     !it.isEncoder && it.isSoftwareDecoder() && mime in it.supportedTypes
                 }
                 if (software != null) {
                     try {
+                        attempt.name = software.name
+                        attempt.nameSrc = "exact"
                         return MediaCodec.createByCodecName(software.name)
                     } catch (error: Exception) {
                         Log.w(TAG, "software decoder unavailable name=${software.name} mime=$mime", error)
                     }
                 }
             } else {
-                // M6e：API16 也要能挑软解（低版本分支就是靠软解绕开厂商硬解异常）。
-                // M6i：T43 曾误判"清单枚举恒为空"；T44 已证实 `MediaCodecList.static` 能拿到 38 个
-                // 组件（`MediaCodec.static` 才是 NoSuchMethodException）。这里仍走 probe 兜底。
+
                 val name = probeSoftwareDecoderName(mime)
                 if (!softwareProbeLogged) {
                     softwareProbeLogged = true
@@ -930,6 +773,8 @@ private class VideoDecoder(
                 }
                 if (name != null) {
                     try {
+                        attempt.name = name
+                        attempt.nameSrc = "exact"
                         return MediaCodec.createByCodecName(name)
                     } catch (error: Exception) {
                         Log.w(TAG, "software decoder unavailable name=$name mime=$mime", error)
@@ -937,6 +782,9 @@ private class VideoDecoder(
                 }
             }
         }
+
+        attempt.name = defaultDecoderNameFor(mime)
+        attempt.nameSrc = if (attempt.name != null) "inferred" else null
         return MediaCodec.createDecoderByType(mime)
     }
 
@@ -958,17 +806,16 @@ private class VideoDecoder(
         }
         val codec = decoder
         if (codec != null) {
-            // API16 适配：setOutputSurface 是 API 23+，低版本没有该能力，直接重建解码器。
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 try {
-                    // vc237（A1）：换 surface 前把待渲帧归还旧 surface，避免旧帧渲到新 surface。
+
                     discardPendingOutputs(codec)
                     codec.setOutputSurface(surface)
                     Log.i(TAG, "video decoder output surface updated")
-                    // 新 surface 上首帧必须来自干净 IDR（旧 surface 的在途帧到新 surface 上就是花屏/绿线）。
+
                     beginRenderHold("surface swapped (setOutputSurface)")
-                    // 1.0.29（AC8227 倒车闪屏）：surface 重新接线立即请求关键帧，
-                    // 不等首帧 P 帧被拒才触发 —— 缩短倒车结束后的黑屏恢复期。
+
                     forceKeyFrameRequest("surface reattached")
                     return
                 } catch (error: Exception) {
@@ -977,20 +824,12 @@ private class VideoDecoder(
             }
         }
         releaseDecoder()
-        // vc272（方案 A·TS7 切桌面回来花屏）：重建解码器路径与上方 setOutputSurface
-        // 分支同样要 renderHold=true。缺这行时（TS7 api27 实测 17:44:02）surface 重接
-        // 走 reconfigure，renderHold 仍为 false，流中间的 P 帧无参考直接上屏 → 花屏
-        // 1~1.5s，直到 render stall 检测触发 flush 才自愈。置位后 P 帧只解码不渲染，
-        // 等下一个 IDR 放行——花屏变为一瞬黑屏。
+
         beginRenderHold("surface reattached after reconfigure")
         lastConfig?.let(::configureDecoder)
         if (decoder != null) forceKeyFrameRequest("surface reattached after reconfigure")
     }
 
-    /**
-     * 1.0.29（AC8227 倒车闪屏）：绕过 1s 节流的关键帧请求——resume 是明确的新起点，
-     * 每次 surface 重接都应立即要 IDR，而不是沿用上一轮的节流窗口。
-     */
     private fun forceKeyFrameRequest(reason: String) {
         Log.i(TAG, "video keyframe requested early ($reason)")
         lastKeyFrameRequestNs = System.nanoTime()
@@ -1008,13 +847,11 @@ private class VideoDecoder(
             requestKeyFrameIfDue()
             return
         }
-        // vc277（TS7 花屏二次定案）：抑制期只让 IDR 进解码器。P 帧无参考、解出来就是脏画面；
-        // 只要它们不进 codec，输出队列就不可能有残留帧，IDR 入队即可安全解除抑制。
-        // 这样不依赖厂商 OMX 的 BUFFER_FLAG_KEY_FRAME（SPRD 实测不打该标志）。
+
         if (renderHold && !keyFrame) {
             holdSkippedFrames++
             requestKeyFrameIfDue()
-            // 抑制期没有输出可 drain，兜底计时在这里心跳，防「永不等到 IDR」永久黑屏。
+
             maybeReleaseStaleRenderHold()
             return
         }
@@ -1035,9 +872,7 @@ private class VideoDecoder(
         if (index < 0) { stats.onInputStalled(); recover("video decoder input stalled"); return }
         val input = codecInputBuffer(codec, index)
         if (input == null) {
-            // M6j：`checkNotNull` 抛的就是 IllegalStateException —— 很可能正是 T44 里每帧
-            // `decoder error IllegalStateException` 的来源（API<21 走 getInputBuffers()[index]）。
-            // 现在把它显式报出来（含数组长度），而不是被泛化成"某处 IllegalStateException"。
+
             report(
                 "Video: input buffer unavailable index=$index " +
                     "inputBuffers=${runCatching { codec.inputBuffers?.size }.getOrNull()} " +
@@ -1055,8 +890,7 @@ private class VideoDecoder(
             codec.queueInputBuffer(index, 0, annexB.size, System.nanoTime() / 1000, 0)
             inputSubmitNs.addLast(System.nanoTime())
             referenceChain.onQueued()
-            // vc277：抑制期唯一放行的就是 IDR，它一入队，后续输出必为干净帧，可解除抑制。
-            // 非抑制态下 releaseRenderHold 内部直接返回，零副作用。
+
             if (keyFrame) {
                 releaseRenderHold("keyframe queued (skipped non-IDR=$holdSkippedFrames)")
                 holdSkippedFrames = 0
@@ -1068,13 +902,9 @@ private class VideoDecoder(
         drainOutput(codec)
     }
 
-    /**
-     * M6j：`decoder error ${简单类名}` 这种日志在 T44 把原因完全丢掉了（只有 logcat 有堆栈）。
-     * 这里把 **message** 一定带上，并把**第一条**的堆栈前几帧写进文件日志。
-     */
     private fun errorReport(prefix: String, error: Throwable): String {
         val detail = error.message?.let { ": $it" } ?: ""
-        // M6k：带上最近一帧的类型，区分"丢帧后从 P 帧续解"与"厂商解码器自身出错"。
+
         val frameKind = if (lastFrameKeyFrame) "IDR" else "non-IDR"
         if (!decoderErrorDetailLogged.compareAndSet(false, true)) {
             return "$prefix ${error.javaClass.simpleName}$detail lastFrame=$frameKind; waiting for keyframe"
@@ -1084,10 +914,6 @@ private class VideoDecoder(
         return "$prefix ${error.javaClass.simpleName}$detail lastFrame=$frameKind; waiting for keyframe stack=$frames"
     }
 
-    /**
-     * M6j：软解一旦在真机上失败，就**永久回落到默认解码器**，并明确告诉用户原因。
-     * 否则"勾了强制软解"= 永久无画面（T44：`shown=0.0fps`、每帧 `IllegalStateException`）。
-     */
     private fun fallBackFromSoftwareDecoder(error: Throwable) {
         if (!preferSoftwareHevcDecoder || softwareDecoderDisabled) return
         softwareDecoderDisabled = true
@@ -1095,40 +921,39 @@ private class VideoDecoder(
             "Video: 软解在本机不可用（${error.javaClass.simpleName}" +
                 (error.message?.let { ": $it" } ?: "") + "），已自动回落默认解码器",
         )
+
+        report(
+            "Video: 软解回退诊断 from=software target=${lastDecoderName ?: "unknown"} " +
+                "reason=${error.javaClass.simpleName}",
+        )
     }
 
     private fun recover(reason: String, rebuildDecoder: Boolean = true) {
-        // vc279（老 OMX 脏图定案）：不再一律信任 MediaCodec.flush()。
-        // Android 9 之前的厂商 OMX 在 flush 后经常残留 DPB 参考状态，随后送入的 IDR
-        // 会在残留状态上解出脏帧并被后续 P 帧继承——观感是一张脏图停住、滑动触发
-        // 1~2 次新 IDR 才恢复。Codec2（API28 起成为默认路径）flush 语义干净，
-        // 保留 flush 以省掉重建开销。
+
         val rebuild = rebuildDecoder || Build.VERSION.SDK_INT < Build.VERSION_CODES.P
         Log.w(TAG, "Video recovery: $reason; waiting for keyframe")
         stats.onRecovery()
         report("recovery: $reason; waiting for keyframe" + if (rebuild) "" else " (flush decoder)")
         beginRenderHold("recover: $reason")
         if (rebuild) {
-            // Recreate with codec-specific data: flush can discard CSD before the first output.
+
             releaseDecoder()
         } else {
-            // M6k：不重建解码器时，必须把解码器里"在途"的旧输入/输出帧清掉。否则恢复后
-            // 它会把丢帧前残留的画面吐出来，与新关键帧混排 —— 观感就是花屏/跳帧。
+
             flushDecoder()
         }
         referenceChain.reset()
         requestKeyFrameIfDue()
     }
 
-    /** M6k：清空解码器在途帧（不释放组件）。失败则退化为重建，保证下次喂帧前状态一致。 */
     private fun flushDecoder() {
         val codec = decoder ?: return
-        // vc237（A1）：flush 后旧输出索引失效，先把仍在排队的待渲帧归还。
+
         discardPendingOutputs(codec)
         try {
             codec.flush()
             stats.onFlush()
-            // vc280（#13）：flush 丢弃在途输入帧，配对时刻同步清空。
+
             inputSubmitNs.clear()
         } catch (error: Exception) {
             Log.w(TAG, "video decoder flush failed; rebuilding instead", error)
@@ -1140,9 +965,7 @@ private class VideoDecoder(
         val now = System.nanoTime()
         if (lastKeyFrameRequestNs != 0L && now - lastKeyFrameRequestNs < 1_000_000_000L) return
         lastKeyFrameRequestNs = now
-        // 1.0.29（AC8227 倒车闪屏）：恢复看门狗——关键帧连发 3 次仍无渲染帧，
-        // 大概率不是解码问题而是 control 通道已死（forceKeyFrame 发不达）。
-        // 落一条诊断日志，供会话级恢复逻辑定位（AC8227 实测：发到第 8 秒才暴露 Socket closed）。
+
         keyframeRequestsWithoutRender++
         if (keyframeRequestsWithoutRender == KEYFRAME_STALL_REPORT_AFTER && !keyframeStallReported) {
             keyframeStallReported = true
@@ -1156,19 +979,14 @@ private class VideoDecoder(
 
     private fun drainOutput(codec: MediaCodec) {
         val info = MediaCodec.BufferInfo()
-        // 1.1.3（绿线修复① + burst 节流）：原实现每个输出帧都立刻 release(render=true)，
-        // Wi-Fi 断流后突发 N 帧时，旧 MTK overlay/显示管线跟不上连续合成 → 短暂绿线，
-        // 中间帧还都是肉眼看不见的闪过（纯浪费合成算力）。
-        // 改法：只持有最新一个输出缓冲，被更新帧取代的旧帧静默归还（render=false），
-        // 等没有新帧时才真正渲染最新帧 —— burst 期间合成量 N→1，撕裂源消失。
+
         var pendingIndex = -1
-        // vc239（VID-234-03）：合并模式下当前持有帧的入队时刻（纯观测）。
+
         var pendingSinceNs = 0L
         fun renderPending(): Boolean {
-            // vc276：OMX 不给关键帧输出打标志时的兜底解除（避免永久黑屏）。
+
             maybeReleaseStaleRenderHold()
-            // vc237（A1）：待渲帧先出队；未到节拍再放回队首。关开关仍走原 pendingIndex，
-            // 合并/丢弃行为与 vc236 逐字节一致。加锁只为防 close/flush 线程并发清队。
+
             val queued = if (noCoalesce) {
                 synchronized(pendingOutputs) {
                     if (pendingOutputs.isEmpty()) null else pendingOutputs.removeFirst()
@@ -1176,14 +994,9 @@ private class VideoDecoder(
             } else null
             val index = if (noCoalesce) (queued?.index ?: -1) else pendingIndex
             if (index >= 0) {
-                // 1.1.3 修复（8815 011235 无画面定案②）：**不得按 info.size 过滤**——Surface 输出模式下
-                // 高通 OMX 的输出 BufferInfo.size 恒为 0（数据直送 surface，size 无意义），
-                // 按 size>0 过滤会把每一帧都当"零长度填充"静默丢掉 → shown=0 全黑。
-                // 渲染判据只看 surface、renderHold 与渲染节奏间隔。
+
                 val nowNs = System.nanoTime()
-                // vc236（VID-234-01 / A2）：开关打开且 pacer 已有 VSYNC 序号时，按「每个刷新周期
-                // 最多一帧」放行；pacer 未就绪（seq=0，含线程启动失败）或开关关闭时，一律回落
-                // 16ms 时间门控——低版本/异常走安全路径，行为与 vc235 完全一致。
+
                 val vsyncSeq = vsyncPacingSeq()
                 val vsyncDriven = vsyncSeq != 0L
                 val due = if (vsyncDriven) {
@@ -1192,50 +1005,47 @@ private class VideoDecoder(
                     lastRenderRequestNs == 0L || nowNs - lastRenderRequestNs >= RENDER_MIN_INTERVAL_NS
                 }
                 val render = outputSurface != null && !renderHold && due
-                // vc235（VID-234-01 / A0）：纯观测——门控/VSYNC 判据未放行且 surface 正常、
-                // 非恢复挂起，说明这一帧是被节奏挡掉（不是因为来了新帧）。不参与 render 判定。
-                // vc237（A1）：不合并模式下未放行的帧仍留在队列（延后而非丢弃），不计 dueGated。
+
                 if (!render && !noCoalesce && outputSurface != null && !renderHold && !due) {
                     stats.onDueGated()
                 }
                 if (render) {
                     lastRenderRequestNs = nowNs
                     if (vsyncDriven) lastRenderVsyncSeq = vsyncSeq
-                    // vc239（VID-234-03）：入队→上屏耗时（含节拍等待），只记最大值，不影响调度。
+
                     val enqueuedNs = if (noCoalesce) (queued?.enqueuedNs ?: nowNs) else pendingSinceNs
                     if (enqueuedNs > 0) stats.onHold(nowNs - enqueuedNs)
                 }
-                // vc237（A1）：不合并且未到 VSYNC 时**不归还**缓冲——帧放回队首等下一次节拍；
-                // 合并模式与 vc236 完全相同（无论是否渲染都归还缓冲）。
+
                 if (render || !noCoalesce) {
                     if (noCoalesce) {
                         try {
                             codec.releaseOutputBuffer(index, render)
                         } catch (_: Exception) {
-                            // close/flush 竞态：组件正在拆除，归还失败按 best effort 处理。
+
                         }
                     } else {
                         codec.releaseOutputBuffer(index, render)
                         pendingIndex = -1
                     }
                 } else if (outputSurface != null && !renderHold) {
-                    // 放回队首时必须带原始入队时刻，否则 maxHoldMs 会被门控等待反复清零。
+
                     val frame = queued
                     if (frame != null) synchronized(pendingOutputs) { pendingOutputs.addFirst(frame) }
                 } else {
-                    // 无 surface / 恢复挂起：不积压，直接归还，避免解码器输出缓冲被长期占用。
+
                     try {
                         codec.releaseOutputBuffer(index, false)
                     } catch (_: Exception) {
-                        // Best effort：组件可能正在拆除。
+
                     }
                 }
                 if (render) {
                     stats.onRendered()
-                    lastRenderNanos = nowNs // vc150：静默渲染看门狗的「上次渲染」基准
-                    // vc253：首帧锚点（只记第一次），供 60s Wi-Fi 采样窗口计算。
+                    lastRenderNanos = nowNs
+
                     if (firstRenderNanos == 0L) firstRenderNanos = nowNs
-                    // 1.0.29：恢复看门狗复位——有画面了，通道健康。
+
                     keyframeRequestsWithoutRender = 0
                     keyframeStallReported = false
                     if (!renderedFrameLogged) {
@@ -1250,39 +1060,29 @@ private class VideoDecoder(
         while (running) {
             val index = codec.dequeueOutputBuffer(info, 0)
             when {
-                // 1.1.3 修复（8815 010252 无画面定案①）：TRY_AGAIN 必须**无条件退出**本轮 drain。
-                // 上一版写成 `if (renderPending()) return`，无挂起帧时 renderPending 返回 false，
-                // 循环继续 → dequeue 又是 TRY_AGAIN → **忙死循环**：解码线程卡死在本函数，
-                // 队列无人消费（无 stats/无首帧/无关键帧请求），网络层视频包堆积——1.1.3 首包即中招。
+
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> { renderPending(); return }
                 index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     renderPending()
                     logOutputFormat(codec.outputFormat)
                 }
                 index >= 0 -> {
-                    // vc280（#13）：解码耗时 = 本输出可用时刻 - 对应输入帧入队时刻。
-                    // codec 配置缓冲不对应任何输入帧（否则 FIFO 会整体错位一格），跳过。
+
                     if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                         val submittedNs = inputSubmitNs.pollFirst()
                         if (submittedNs != null) {
                             stats.onDecodeLatency(System.nanoTime() - submittedNs)
                         }
                     }
-                    // vc277：抑制期的干净性由「输入侧只放 IDR」保证，输出侧不再做关键帧标志判定
-                    //（SPRD OMX 不打 BUFFER_FLAG_KEY_FRAME，靠它会退化成 1.5s 兜底解除→花屏）。
+
                     if (noCoalesce) {
-                        // vc237（A1）：不合并——后到帧不再挤掉待渲帧，按到达顺序入队。
-                        // 恢复挂起期（renderHold，等干净 IDR）不积压旧流帧，直接归还。
+
                         if (renderHold) {
                             codec.releaseOutputBuffer(index, false)
                         } else {
-                            // vc239（VID-234-03）：入队即记时刻，并在入队后采样队列深度峰值。
+
                             val pending = PendingOutput(index, System.nanoTime())
-                            // vc278（跟手度）：队列硬封顶。不合并模式是「一个 VSYNC 上屏一帧」，
-                            // 出队被面板刷新率卡在 ≤60fps；链路突发把队列灌深后入队速率同为
-                            // ≤60fps，积压永远不会自愈 → 画面长期比手指慢几十~上百毫秒。
-                            // 只保留 MAX_PENDING_OUTPUT_FRAMES 帧余量，超出就归还最旧的待渲帧
-                            // （render=false）：丢的只是「已解码帧的显示机会」，不触碰参考链。
+
                             var droppedIndex = -1
                             val depth = synchronized(pendingOutputs) {
                                 while (pendingOutputs.size >= MAX_PENDING_OUTPUT_FRAMES) {
@@ -1295,16 +1095,14 @@ private class VideoDecoder(
                                 try {
                                     codec.releaseOutputBuffer(droppedIndex, false)
                                 } catch (_: Exception) {
-                                    // close/flush 竞态：组件正在拆除，best effort。
+
                                 }
                                 stats.onSuperseded()
                             }
                             stats.onPendingDepth(depth)
                         }
                     } else {
-                        // 上一帧被更新帧取代：静默归还，不上合成器。
-                        // vc235（VID-234-01 / A0）：只加归因计数——口径=因新帧到达而
-                        // releaseOutputBuffer(pendingIndex, false) 丢弃；不改变合并策略。
+
                         if (pendingIndex >= 0) {
                             codec.releaseOutputBuffer(pendingIndex, false)
                             stats.onSuperseded()
@@ -1313,14 +1111,14 @@ private class VideoDecoder(
                         pendingSinceNs = System.nanoTime()
                     }
                 }
-                // 负值未知码（防御）：与 TRY_AGAIN 同样必须退出，防忙循环。
+
                 else -> { renderPending(); return }
             }
         }
     }
 
     private fun logOutputFormat(format: MediaFormat) {
-        // 1.0.11（FE-6 拉伸）：实际编码尺寸以 crop 为准（部分解码器 KEY_WIDTH/HEIGHT 是对齐后的 stride 尺寸）。
+
         val cropLeft = format.intOrNull("crop-left")
         val cropTop = format.intOrNull("crop-top")
         val cropRight = format.intOrNull("crop-right")
@@ -1353,11 +1151,6 @@ private class VideoDecoder(
         )
     }
 
-    /**
-     * vc237（A1）：归还所有待渲输出缓冲。flush / 换 surface / 重建之前必须调用，否则被持有
-     * 的缓冲会悬空（flush 后索引失效，或渲到旧 surface）。关开关时队列恒空，零额外开销。
-     * 仅解码线程访问（与 drainOutput 同线程）。
-     */
     private fun discardPendingOutputs(codec: MediaCodec) {
         while (true) {
             val index = synchronized(pendingOutputs) {
@@ -1367,7 +1160,7 @@ private class VideoDecoder(
             try {
                 codec.releaseOutputBuffer(index, false)
             } catch (_: Exception) {
-                // Best effort：flush/stop 前后该索引可能已失效。
+
             }
         }
     }
@@ -1376,30 +1169,24 @@ private class VideoDecoder(
     private fun releaseDecoder() {
         val codec = decoder
         decoder = null
-        // vc280（#13）：在途输入帧随组件一起消失，清掉配对时刻，防后续统计错位。
+
         inputSubmitNs.clear()
         if (codec != null) {
-            // vc237（A1）：重建前归还待渲帧，避免缓冲悬空。
+
             discardPendingOutputs(codec)
             try {
                 codec.stop()
             } catch (_: Exception) {
-                // Best effort.
+
             }
             try {
                 codec.release()
             } catch (_: Exception) {
-                // Best effort.
+
             }
         }
     }
 
-    /**
-     * vc253（出画后掉帧取证）：首帧后 60s 内，把 Wi-Fi 侧只读采样并入同一条 video stats 行，
-     * 让「编码侧降档（fps/码率主动降）」与「射频侧丢包（RSSI/link speed 掉）」能在同一时刻对照。
-     * vc256：采样取自 `WifiManager.getConnectionInfo()`，是车机作为 STA 连外部路由的那条链路，
-     * 与 CarPlay 热点无关——前缀改成 `sta=`，避免被误读成 CarPlay 链路质量。
-     */
     private fun withWifiSample(line: String): String {
         val anchor = firstRenderNanos
         if (anchor == 0L || System.nanoTime() - anchor > WIFI_SAMPLE_WINDOW_NS) return line
@@ -1415,40 +1202,24 @@ private class VideoDecoder(
         const val TAG = "xcertplay-usb"
         const val MAX_INPUT_SIZE = 8 * 1024 * 1024
         const val INPUT_TIMEOUT_US = 10_000L
-        // M6j：解码失败首次落盘时附带的堆栈帧数（够定位"是哪一步抛的"即可）。
+
         const val ERROR_STACK_FRAMES = 4
-        // 1.0.29：恢复看门狗阈值——关键帧请求达此次数仍无渲染帧，报通道疑似死亡（只报一次）。
+
         const val KEYFRAME_STALL_REPORT_AFTER = 3
-        // vc253：首帧后 Wi-Fi 侧采样的窗口长度（与「出画后掉帧」复现窗口 60s 对齐）。
+
         const val WIFI_SAMPLE_WINDOW_NS = 60_000_000_000L
-        // 可容忍的最大排队延迟：帧从到达到被解码超过它，就判为"积压"——丢队列 + 等关键帧。
-        // M6b：250ms → 350ms。C8815 上解码偶发被抢占（processMaxUs 峰值 111ms/包），250ms 会被
-        // 误判成积压而频繁 forceKeyFrame（每次触发画面冻结到关键帧到达，主观上更卡）；
-        // 350ms 留出余量，只在真积压（网络/渲染真的跟不上）时才丢帧。
-        // 1.1.3（运动噪块修复①）：8815 实测 Wi-Fi 每 ~0.9s 一次 radio gap（maxGap 普遍 830~980ms），
-        // 350ms 阈值让每个 gap 都触发「丢队列+flush+等 IDR」——运动段 backlog/flush 每 5s 窗口 1~2 次，
-        // 老 Adreno 203 档解码器在频繁 mid-GOP flush + 突发灌帧下会静默输出纠错噪块（不报错）。
-        // 解码实测 60~100fps 远超流速率，积压可自排空：阈值抬到 1100ms（>gap 周期），gap 后的
-        // 突发帧直接续解，不再清解码器——既消 flush churn，也消每次恢复的冻结等待。
+
         const val MAX_FRAME_AGE_NS = 1_100_000_000L
-        // 1.1.3（绿线修复③）：最小渲染间隔 ≈ 一帧显示周期（60Hz→16.7ms）。
-        // burst 期间解码速度可到 60~100fps，超频渲染在老显示管线上出 scanout 异常（绿线）。
+
         const val RENDER_MIN_INTERVAL_NS = 16_000_000L
-        // vc150（T3 来电假死）：静默渲染看门狗阈值/限频——3s 零渲染且流在来即判假死
-        // （来电/通话/Siri 流重建后只发 P 帧不补参数集），恢复后 10s 内不再重复触发。
+
         const val RENDER_STALL_THRESHOLD_NS = 3_000_000_000L
         const val RENDER_STALL_RECOVERY_INTERVAL_NS = 10_000_000_000L
-        /** vc300：stall 诊断日志最小间隔（恢复仍按 10s 限频，只节流日志）。 */
+
         const val RENDER_STALL_REPORT_INTERVAL_NS = 60_000_000_000L
-        // vc277：兜底时限。抑制期只放 IDR 进来，正常 1s 内就能拿到（surface 重接会立即要 IDR
-        // 且每 1s 重发请求）；超过该时限仍未见到 IDR 才退回「按普通帧续解」，避免永久黑屏。
-        // 取值依据（TS7 有线实测 19:26:57）：iPhone 对 forceKeyFrame 的响应并不及时，天然 IDR
-        // 在解码器创建后 ~5s 才到。因此兜底必须显著大于该窗口，否则会在 IDR 到达前就放行
-        // P 帧——那一段既不会出画（无参考），还可能让厂商解码器吐出脏缓冲。
+
         const val RENDER_HOLD_FALLBACK_NS = 8_000_000_000L
-        // vc278（跟手度）：不合并模式待渲队列硬上限。出队被 VSYNC 卡在 ≤60fps，链路突发后
-        // 队列只会越来越深且不自愈；封顶 2 帧把稳态显示延迟再压约 16ms，代价是极端突发时
-        // 丢弃「最旧的显示机会」（不影响解码参考链）。
+
         const val MAX_PENDING_OUTPUT_FRAMES = 2
         val START_CODE = byteArrayOf(0x00, 0x00, 0x00, 0x01)
     }
@@ -1465,45 +1236,33 @@ private fun MediaFormat.intOrNull(key: String): Int? =
         }
     }
 
-/** Decodes AAC-LC/Opus to PCM and plays it, or plays wired LPCM directly. */
 private class AudioRenderer(
     val format: AudioFormat,
     private val advancedAudioChannelMapping: Boolean,
     private val mediaBufferMillis: Int,
-    /** vc156：媒体预缓冲开关（构造时快照，见外层同名参数注释）。 */
+
     private val prebufferEnabled: Boolean,
     private val report: (String) -> Unit,
-    /** M6c/M6d：通道活跃状态变化（PHONE=听筒/扬声器、NAVIGATION/MEDIA=duck）。 */
+
     private val onChannelState: ((AudioChannel?, Boolean) -> Unit)? = null,
-    /** M6x：媒体/导航各自的传统 stream type 覆盖（0=usage 路由，1~20=旧构造 streamType）。 */
+
     private val mediaStreamOverride: Int = 0,
     private val navStreamOverride: Int = 0,
-    /**
-     * 1.0.16（P0-1）：true 时 PHONE 通道按 USAGE_MEDIA（STREAM_MUSIC）路由扬声器，
-     * 不再走 VOICE_COMMUNICATION+IN_COMMUNICATION（华为等 ROM 无真实通话时该 DSP 路径静默）。
-     */
+
     private val callsRoutedToMedia: Boolean = false,
-    /**
-     * 1.1.2（EU5 双向无声）：true 时 ASSISTANT（speechrecognition）与 NAVIGATION（type=101
-     * default）通道按 USAGE_MEDIA 路由——PATEO 等老 HAL 对这两个 usage 静音。
-     */
+
     private val voiceRoutedToMedia: Boolean = false,
 ) : Closeable {
     private data class AudioPacket(val rtp: ByteArray, val sample: Int)
 
     private val queue = LinkedBlockingQueue<AudioPacket>(MAX_QUEUED_PACKETS)
-    // vc156（#814，移植自上游 0.2.21 MediaPacketLagGuard + AndroidMediaSink 接线）：
-    // 仅媒体流启用。短 Wi-Fi 追包突发不动；压缩包积压（RTP 时间戳跨度）>1.5s 且持续
-    // >1.5s 才丢过期未解码包追平到 0.5s。上游配套的 MediaClockTrim「积压不学时钟」守卫
-    // 在本分支无对应物（lite 没有时钟学习/倍速微调），故只需移植丢帧半边。
-    // lite AudioFormat 无 rtpClockRate 字段：CarPlay 音频流 RTP 时钟率==采样率，直接用之。
+
     private val mediaLagGuard = if (format.audioType == "media") MediaPacketLagGuard(format.sampleRate) else null
     private var lagRecoveryReports = 0
     @Volatile private var running = true
     @Volatile private var started = false
     private var codec: MediaCodec? = null
-    // M5a：本机没有 OPUS 解码器（API16）时改用内置 libopus 软件解码。两者互斥：
-    // codec != null 走 MediaCodec，否则走它；都为 null 才是"这条流注定静音"。
+
     private var nativeOpusDecoder: NativeOpusDecoder? = null
     private var firstSoftwareOpusLogged = false
     private var track: AudioTrack? = null
@@ -1511,17 +1270,12 @@ private class AudioRenderer(
     private var playbackStarted = false
     private var prebufferBytes = 0
     private var startThresholdBytes = 0
-    // M6v：低水位补缓冲（EasyPlay 逆向方案）。queuedMs 由「累计写入 vs 播放头」估算（API16 无
-    // getUnderrunCount），跌破水位 = 即将 rebuffer：只 pause 不 flush、不重置 track，等上层补包、
-    // prebuffer 重新攒到 startThreshold 后再 play，避免 AudioFlinger 跑空产生 underrun 咔哒声。
-    // watermark 取 min(capacity/4, start/2, capacity-start)：末项保证「残量 + 起播阈值 < 容量」，
-    // 否则暂停态下 prebuffer 写满整条 paused track 会永久阻塞（write 对暂停且满的轨不返回）。
+
     private var lowWatermarkMs = 0L
     private var watermarkPauseNs = 0L
     private var lowWatermarkLogged = false
     private var fadeApplied = false
-    // M6f：丢包补偿（填静音）之后，下一段真实音频要淡入，消除"静音→有声"的爆音；
-    // lastSampleValue 用来在填静音前做一小段淡出（硬切静音同样会"啪"一下）。
+
     private var fadeInAfterGap = false
     private var lastSampleValue = 0
     private var droppedPacketsLogged = false
@@ -1537,53 +1291,45 @@ private class AudioRenderer(
     private val lastArrivalNs = AtomicLong()
     private val maxArrivalGapMs = AtomicLong()
     private var maxWriteMs = 0L
-    // M5a：软件 OPUS 解码耗时（弱机性能验收用，随 stats 一起清零）。
+
     private var maxDecodeMs = 0L
     private var statsWindowStartNs = 0L
     private var statsLastUnderruns = 0
     private var bytesPerSecond = 0
-    // M6a：弱机优化的量化依据（CPU 占用 / 线程数）。与视频 stats 各自独立窗口。
+
     private val processLoad = ProcessLoadSampler()
     private val bufferProgress = AudioBufferProgress(if (format.channels >= 2) 4 else 2)
     private var underrunsAtPlaybackStart = 0
     private var lastPcmWriteNs = 0L
     private var rebufferCount = 0
-    // P0: RTP frame-loss compensation state (see compensateMissingFrames).
+
     private var lastTimestampUs = -1L
     private var lastIncrementUs = 0L
     private var expectedTimestampUs = -1L
     private var silenceScratch = ByteArray(0)
-    // M6k：丢包遮蔽（PLC）。保存最近约 20ms 的真实 PCM，缺口时平铺它并整体淡出，
-    // 代替"整段填静音"——2.4GHz 成片丢包下，纯静音缺口听感就是"声音断续"。
+
     private var lastPcmTail = ByteArray(0)
     private var packetsCompensated = 0L
     private var gapUsCompensated = 0L
-    // M6c/M6d：本条流落在哪个 CarPlay 音频通道（audioRoute() 里写），以及是否已把"通道活跃"通知出去。
+
     @Volatile private var routeChannel: AudioChannel? = null
     private var channelActiveNotified = false
 
-    /** 供 sink 侧判断是否需要 duck（MEDIA）/路由（PHONE）。 */
     val channel: AudioChannel? get() = routeChannel
 
-    /** M6d：调本轨的播放音量（1.0 = 原音量）。导航播报时把音乐压到 duck 值。 */
     fun setPlaybackVolume(factor: Float) {
         val current = track ?: return
         val volume = factor.coerceIn(0f, 1f)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             runCatching { current.setVolume(volume) }
         } else {
-            // API16~20：`AudioTrack#setVolume` 是 **API 21+**，直接调会抛 NoSuchMethodError；
-            // 被 runCatching 吞掉后表现为「duck 静默失效」（导航播报压不住音乐）。
-            // 低版本改用 API 1 就有的 setStereoVolume，左右同值，效果等价。
+
             @Suppress("DEPRECATION")
             runCatching { current.setStereoVolume(volume, volume) }
         }
     }
     private val thread = Thread({
-        // 音频解码 + 写轨：抬到 AUDIO —— 低于收包（URGENT_AUDIO），但高于视频/系统默认，
-        // 避免它和视频解码抢 CPU 时被拖出 underrun。
-        // M6v：部分 ROM 拒绝 setThreadPriority（SecurityException/IllegalArgumentException），
-        // 拒绝时记一行继续跑。值保持 -16：已优于方案目标 nice -8，不降级。
+
         try {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
         } catch (error: Throwable) {
@@ -1605,10 +1351,9 @@ private class AudioRenderer(
             BandwidthMonitor.onAudioBytes(rtp.size)
             val now = System.nanoTime()
             val previous = lastArrivalNs.getAndSet(now)
-            // API16 适配：AtomicLong.accumulateAndGet 是 API 24+，改 CAS 循环。
+
             if (previous != 0L) updateMaxArrivalGap((now - previous) / 1_000_000L)
-            // vc156（#814）：入队前先做积压检查。短突发原样保全；确认真积压（>1.5s 持续
-            // >1.5s）才丢弃队首过期未解码包，让音乐追平到正在播放的位置而不是拿旧包续播。
+
             val removed = mediaLagGuard?.recover(queue, sample, AudioPacket::sample, now) ?: 0
             if (removed > 0) {
                 packetsDropped.addAndGet(removed)
@@ -1631,16 +1376,11 @@ private class AudioRenderer(
         }
     }
 
-    /** 1.1.6(vc76)：最近一次收包时刻（媒体断供看门狗判「音频面死亡」用）。 */
     fun lastArrivalNanos(): Long = lastArrivalNs.get()
 
     override fun close() {
         running = false
-        // vc178：原先只 interrupt()。若线程正阻塞在 `track.write(..., WRITE_BLOCKING)`，
-        // interrupt **打不断**这次阻塞写（AudioTrack.write 不响应中断）⇒ run() 的收尾
-        // （含 release() 与 native decoder 释放）永远执行不到 ⇒ 每次重连泄漏一个 AudioTrack
-        // + 一个 native 解码器实例，低端机上累积到 AudioFlinger 拒绝再建轨（音频彻底哑）。
-        // 先 stop() 让阻塞写立即返回，再 interrupt 兜住 sleep/wait 场景。
+
         runCatching { track?.stop() }
         thread.interrupt()
     }
@@ -1651,9 +1391,7 @@ private class AudioRenderer(
                 AudioCodecKind.AAC_LC -> configureCodec(MediaFormat.MIMETYPE_AUDIO_AAC)
                 AudioCodecKind.OPUS -> {
                     configureCodec(MediaFormat.MIMETYPE_AUDIO_OPUS)
-                    // M5a：API16 本机没有 OMX.google.opus.decoder（API21+ 才有），而 /info **必须**
-                    // 声明 OPUS（T26/T33/T34 三次证伪"清 OPUS 换 PCM"）⇒ 导航/通话/Siri 的 OPUS
-                    // 下行只能靠内置 libopus 解出来，否则一直静音（T35：rx 有包、outputBuffersTotal=0）。
+
                     if (codec == null) {
                         nativeOpusDecoder = NativeOpusDecoder.create(format.sampleRate, format.channels)
                         report(
@@ -1669,23 +1407,20 @@ private class AudioRenderer(
             createTrack()
             while (running) {
                 queue.poll(AUDIO_POLL_MILLIS, TimeUnit.MILLISECONDS)?.let(::handle)
-                // Output becomes ready asynchronously, including after the last packet of a burst.
-                // Waiting for the next UDP packet can strand decoded sound for hundreds of ms.
+
                 codec?.let(::drainCodec)
                 maintainPlaybackBuffer()
                 logStatsIfDue()
             }
         } catch (_: InterruptedException) {
-            // Worker shut down.
+
         } catch (error: Exception) {
             if (running) {
                 Log.e(TAG, "audio renderer worker failed | ${error.boundedTrace()}")
                 report("Audio: renderer failed audioType=${format.audioType} error=${error.javaClass.simpleName}")
             }
         } catch (error: Throwable) {
-            // Error（NoClassDefFoundError / UnsatisfiedLinkError / OutOfMemoryError …）不会进上面的
-            // catch(Exception)；逃出去就是线程死亡 → 进程被系统杀掉（实测 C8815 无声闪退、零日志）。
-            // 这里兜住并写进文件日志，让"哪条流、什么类型"可判读。
+
             if (running) {
                 Log.e(TAG, "audio renderer worker crashed | ${error.boundedTrace()}")
                 report("Audio: renderer crashed audioType=${format.audioType} error=${error.javaClass.name}")
@@ -1719,13 +1454,7 @@ private class AudioRenderer(
             )
         }
         codec = try {
-            // 面包屑（2026-10-03 闪退排查）：创建解码器是唯一会进入厂商 OMX/HAL 的操作，
-            // 先落地"即将创建"，进程若死在这里，日志最后一行就是它。
-            //
-            // M4m 修复：**本机没有这个 mime 的解码器时绝不调用 createDecoderByType**。
-            // T32 实证（C8815/API16，一开导航就闪退）：日志最后一条是
-            // `Audio: creating decoder mime=audio/opus codec=OPUS type=100`，之后进程消失、无 `[crash]`
-            // ⇒ 厂商 OMX 层原生崩溃，Java 侧 catch 拦不住。先查组件列表（不实例化）再决定创建。
+
             if (!codecComponentExists(mime, encoder = false)) {
                 report("Audio: decoder absent，跳过创建 mime=$mime codec=${format.codec} type=${format.payloadType}（本机无该组件，创建会原生崩进程）")
                 null
@@ -1739,7 +1468,7 @@ private class AudioRenderer(
                     report("Audio: decoder ready mime=$mime name=${codecName(created)} type=${format.payloadType}")
                     created
                 } catch (error: Exception) {
-                    // configure/start 失败时已创建的 codec 必须释放，否则泄漏 native 组件
+
                     runCatching { created.release() }
                     throw error
                 }
@@ -1752,7 +1481,7 @@ private class AudioRenderer(
     }
 
     private fun createTrack() {
-        // 面包屑：AudioTrack 构造会进入 AudioFlinger/HAL，是第二个可能原生崩溃的点。
+
         report("Audio: creating track type=${format.payloadType} codec=${format.codec} " +
             "rate=${format.sampleRate} channels=${format.channels} audioType=${format.audioType}")
         val encoding = AndroidAudioFormat.ENCODING_PCM_16BIT
@@ -1767,19 +1496,9 @@ private class AudioRenderer(
         val plan = MediaAudioBuffer.plan(format.audioType, format.sampleRate, format.channels, minBuffer, mediaBufferMillis)
         val frameBytes = if (format.channels >= 2) 4 else 2
         bytesPerSecond = format.sampleRate * frameBytes
-        // AudioTrack.Builder()/AudioFormat.Builder()/getBufferSizeInFrames() are API 23+; calling
-        // them on Android 5.x throws NoSuchMethodError (an Error no catch() intercepts) as soon
-        // as the first audio stream starts. API 23+ keeps the builder (zero behaviour change on
-        // every tested device); API 21/22 falls back to the legacy constructor with a stream type
-        // approximating the mapped AudioAttributes usage, using the requested buffer as capacity.
-        // API16 适配（A3）：AudioAttributes 类本身是 API 21，4.1/4.4 上构造即 NoClassDefFoundError。
-        // 先算纯 Int 的 usage/contentType（AudioAttributes.USAGE_* 为编译期内联常量，16 上安全），
-        // 仅 >=23 分支构造 AudioAttributes 对象；4.x 与 5.x 统一走旧 AudioTrack 构造。
+
         val route = audioRoute()
-        // M6x：媒体/导航流的传统 streamType 覆盖（参考 fork）。0=走现有 usage 路由路径；
-        // 1~20=旧 AudioTrack 构造（车机音频流编号，部分车机 ROM 只认传统 stream type 才
-        // 路由到指定输出）。构造抛异常或 state != STATE_INITIALIZED（ROM 拒绝）时回退
-        // usage 构建，保证总有声。通话/助手等其他通道不做覆盖。
+
         val streamOverride = when (routeChannel) {
             AudioChannel.MEDIA -> mediaStreamOverride
             AudioChannel.NAVIGATION -> navStreamOverride
@@ -1825,12 +1544,7 @@ private class AudioRenderer(
             plan.trackBufferBytes
         }
         startThresholdBytes = MediaAudioBuffer.startBytesFor(plan.startBytes, capacityBytes, PREBUFFER_WRITE_CHUNK_BYTES)
-        // vc156（移植自上游 0.2.21 BufferedAudioStream 预缓冲语义，LEAD_MILLIS=1000ms）：
-        // 仅媒体流且开关开启时，把起播/复播水位抬到 max(配置阈值, ~1s)。**不新增第二层缓冲**：
-        // 预缓冲的就是 AudioTrack 这一条 MODE_STREAM 队列本身，容量仍由 MediaAudioBuffer.plan
-        // 规划（媒体池 ≥ MEDIA_MIN_CAPACITY_MILLIS=1500ms，1s 水位放得下）；水位抬高后
-        // 低水位 rebuffer（lowWatermarkMs）按同一条 startThresholdBytes 派生，语义自动对齐。
-        // 再过一次 startBytesFor 钳制：保证 start ≤ capacity-写块，暂停态 blocking write 不卡死。
+
         if (prebufferEnabled && format.audioType == "media") {
             val leadBytes = (bytesPerSecond.toLong() * PREBUFFER_LEAD_MILLIS / 1000L).toInt()
             if (leadBytes > startThresholdBytes) {
@@ -1846,14 +1560,13 @@ private class AudioRenderer(
                 )
             }
         }
-        // M6v：低水位 = min(容量 25%, 起播阈值一半, 容量-起播阈值)。第三项防死锁：暂停态补缓冲时
-        // 「残量(<水位) + 起播阈值」必须小于容量，否则 blocking write 会卡死在写满的 paused track 上。
+
         lowWatermarkMs = minOf(
             capacityBytes * 1000L / bytesPerSecond / 4,
             startThresholdBytes * 1000L / bytesPerSecond / 2,
             (capacityBytes - startThresholdBytes) * 1000L / bytesPerSecond,
         )
-        // M6x：streamType 覆盖生效时在诊断行带上最终路由结论（回退后标 fallback=usage）。
+
         val routeFragment = routeLabel?.let { "route=$it " } ?: ""
         report("Audio: ready audioType=${format.audioType} codec=${format.codec} " +
             "rate=${format.sampleRate} channels=${format.channels} " + routeFragment +
@@ -1866,17 +1579,13 @@ private class AudioRenderer(
                 "rate=${format.sampleRate} channels=${format.channels} " + routeFragment +
                 "buffer=${capacityBytes * 1000L / bytesPerSecond}ms start=${startThresholdBytes * 1000L / bytesPerSecond}ms",
         )
-        // M6c/M6d：输出轨一建好就通知"通道活跃"（PHONE→App 切听筒/扬声器；NAVIGATION→压低音乐）。
+
         if (routeChannel != null && !channelActiveNotified) {
             channelActiveNotified = true
             onChannelState?.invoke(routeChannel, true)
         }
     }
 
-    /**
-     * 现有 usage 路由构建路径（M6x 覆盖回退也走这里）：API 23+ 走 AudioTrack.Builder，
-     * 更低版本走旧构造（按 usage 反推 streamType）。API 23+ 分支仍在运行时 SDK 守卫内。
-     */
     private fun buildUsageRoutedTrack(
         route: AudioRoute,
         channelMask: Int,
@@ -1884,7 +1593,7 @@ private class AudioRenderer(
         trackBufferBytes: Int,
     ): AudioTrack =
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            // API16 适配：AudioAttributes/AudioTrack.Builder 构造内联在此 API 23+ 守卫内。
+
             val attributes = AudioAttributes.Builder()
                 .setUsage(route.usage)
                 .setContentType(route.contentType)
@@ -1907,7 +1616,7 @@ private class AudioRenderer(
             } else {
                 AudioManager.STREAM_MUSIC
             }
-            // 反推结果落进文件日志：这是"导航走媒体音量还是语音音量"的最终判据。
+
             report(
                 "Audio: legacy track streamType=$streamType usage=${route.usage} " +
                     "(3=STREAM_MUSIC 媒体音量, 0=STREAM_VOICE_CALL 语音/通话音量)",
@@ -1931,10 +1640,8 @@ private class AudioRenderer(
         return byteArrayOf((value ushr 8).toByte(), value.toByte())
     }
 
-    /** 纯 Int 音频路由选择：usage/contentType 均为编译期内联常量，API 16 安全。 */
     private data class AudioRoute(val usage: Int, val contentType: Int)
 
-    /** API16 适配（A3）：路由计算不触碰 API 21 的 AudioAttributes 对象。 */
     private fun audioRoute(): AudioRoute {
         val mode = if (advancedAudioChannelMapping) {
             AudioChannelMappingMode.AUTOMOTIVE_BUS
@@ -1955,7 +1662,7 @@ private class AudioRenderer(
                 "mode=$mode channel=${selection.channel} " +
                 "usage=$usage contentType=$contentType",
         )
-        // 路由结论同时写入文件日志：此前只进 logcat，无 adb 时"这条流算哪种音量"无从取证。
+
         report(
             "Audio: route type=${format.payloadType} audioType=${format.audioType} " +
                 "mode=$mode channel=${selection.channel} " +
@@ -1966,17 +1673,16 @@ private class AudioRenderer(
 
     private fun usageFor(channel: AudioChannel): Int = when (channel) {
         AudioChannel.MEDIA -> AudioAttributes.USAGE_MEDIA
-        // 1.0.16（P0-1）：通话走扬声器开关打开 → 按 MEDIA 路由（STREAM_MUSIC），绕开
-        // 华为等 ROM 上 IN_COMMUNICATION DSP 静默路径；走听筒语义时保持原 VOICE 路由。
+
         AudioChannel.PHONE ->
             if (callsRoutedToMedia) AudioAttributes.USAGE_MEDIA
             else AudioAttributes.USAGE_VOICE_COMMUNICATION
         AudioChannel.ASSISTANT ->
-            // 1.1.2：助手/Siri 语音在老 HAL 上静音 → 开关打开时走媒体通道（媒体音量）。
+
             if (voiceRoutedToMedia) AudioAttributes.USAGE_MEDIA
             else AudioAttributes.USAGE_ASSISTANT
         AudioChannel.NAVIGATION ->
-            // 1.1.2：导航/Siri 提示音同受开关控制（NAVIGATION usage 同样存在老 HAL 静音场景）。
+
             if (voiceRoutedToMedia) AudioAttributes.USAGE_MEDIA
             else AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
     }
@@ -1986,7 +1692,6 @@ private class AudioRenderer(
         AudioContentType.SPEECH -> AudioAttributes.CONTENT_TYPE_SPEECH
     }
 
-    /** Minimal OpusHead CSD for the mono 48 kHz stream CarPlay negotiates. */
     private fun opusHead(): ByteArray {
         val head = ByteArray(19)
         "OpusHead".toByteArray(Charsets.US_ASCII).copyInto(head, 0)
@@ -2020,8 +1725,7 @@ private class AudioRenderer(
         when (format.codec) {
             AudioCodecKind.LPCM -> writePcm(byteSwapS16(rtp.copyOfRange(12, rtp.size)))
             AudioCodecKind.AAC_LC -> {
-                // vc178：零拷贝——直接把 RTP 载荷分片 + ADTS 头写进 codec 输入缓冲，
-                // 不再 copyOfRange 一次、adtsFrame 再拼一次（47 包/秒 × 两次全量拷贝）。
+
                 val payloadLength = rtp.size - 12
                 if (payloadLength > 0) {
                     if (!firstAacPayloadLogged) {
@@ -2048,12 +1752,11 @@ private class AudioRenderer(
                     }
                     return
                 }
-                // M5a：本机无 OPUS 解码器时走内置 libopus；解出的 PCM 是 16-bit 小端，
-                // 与 AudioTrack 的 ENCODING_PCM_16BIT 一致，**不需要** LPCM 那样的 byteSwap。
+
                 val decoder = nativeOpusDecoder
                 if (decoder != null) {
                     val startedNs = System.nanoTime()
-                    // 上限给到 40ms（20ms 帧的 2 倍）：opus_decode 会按包内实际帧数解码并返回真实采样数。
+
                     val decodedPcm = decoder.decode(accessUnit, format.sampleRate / 25)
                     val decodeMs = (System.nanoTime() - startedNs) / 1_000_000L
                     if (decodeMs > maxDecodeMs) maxDecodeMs = decodeMs
@@ -2078,19 +1781,6 @@ private class AudioRenderer(
     private fun sampleTimestampUs(sample: Int): Long =
         (sample.toLong() and 0xffff_ffffL) * 1_000_000L / format.sampleRate
 
-    /**
-     * P0: fill holes left by lost RTP packets so the decoded PCM timeline stays continuous.
-     *
-     * The RTP timestamps of packets that actually arrive are contiguous; a positive gap against
-     * the expected timestamp means whole frames never reached this device (logs show
-     * lateOrDuplicate=0, so lost frames never arrive late). For such gaps we synthesize silence
-     * of exactly the missing duration and write it to the track, instead of letting the decoder
-     * emit a hole that AudioTrack renders as an audible dropout.
-     *
-     * A legitimate stream pause (user stops audio, Siri burst ends) also produces a timestamp
-     * jump, so compensation is bounded: only gaps up to [MAX_COMPENSATE_US] while packets keep
-     * flowing within [MAX_PACKET_IDLE_NS] are filled; larger jumps reset the tracking state.
-     */
     private fun compensateMissingFrames(timestampUs: Long) {
         if (lastTimestampUs < 0L) {
             lastTimestampUs = timestampUs
@@ -2124,17 +1814,6 @@ private class AudioRenderer(
         expectedTimestampUs = timestampUs + lastIncrementUs
     }
 
-    /**
-     * M6k：丢包遮蔽。**按缺口长度分流**——这是 T47 实测（C8815，12:36 日志）后修正的关键点：
-     * 该机上音频 UDP 丢包极重（`seqForwardGaps` 每 5s 160~210、`gapCompMs≈3000/5000ms`），
-     * 缺口平均 **约 200ms**（≈10 个 AAC 帧）。若一律"平铺上一帧并整体淡出"，20ms 的样本
-     * 会被重复十几次 → 变成持续的低频嗡嗡声（用户报的"音频异常"）。
-     *
-     * 因此：
-     * - 短缺口（≤ [MAX_CONCEAL_REPEAT_US]）平铺上一帧，听感比"断一小段静音"连续；
-     * - 长缺口（> 该阈值）退回 [writePcmSilence]，只做 5ms 淡出后留静音——不制造持续音调。
-     * 还没有可复用样本时（起播即丢包）同样退回静音。
-     */
     private fun writePcmConcealment(gapUs: Long, bytes: Int) {
         val tailSamples = lastPcmTail.size / 2
         if (tailSamples == 0 || gapUs > MAX_CONCEAL_REPEAT_US) {
@@ -2152,11 +1831,10 @@ private class AudioRenderer(
         if (bytes % 2 != 0) silenceScratch[bytes - 1] = 0
         fadeInAfterGap = false
         writePcm(silenceScratch, 0, bytes)
-        // 遮蔽段之后回来的真实音频要淡入，避免"遮蔽尾巴→真实音频"的爆音。
+
         fadeInAfterGap = true
     }
 
-    /** M6k：把本次写入的最后一段 PCM 存进 [lastPcmTail]（约 20ms，偶数长度），供丢包遮蔽复用。 */
     private fun rememberPcmTail(data: ByteArray, offset: Int, written: Int) {
         if (written <= 0 || bytesPerSecond <= 0) return
         val tailBytes = maxOf(2, (bytesPerSecond / 50 / 2) * 2)
@@ -2170,7 +1848,7 @@ private class AudioRenderer(
         if (bytes <= 0 || bytesPerSecond <= 0) return
         if (silenceScratch.size < bytes) silenceScratch = ByteArray(bytes)
         java.util.Arrays.fill(silenceScratch, 0, bytes, 0)
-        // M6f：不再"硬切静音"——先花约 5ms 从上一个采样线性落到 0，减少爆音。
+
         val fadeSamples = minOf((bytes - bytes % 2) / 2, maxOf(1, format.sampleRate / 200))
         val last = lastSampleValue
         for (index in 0 until fadeSamples) {
@@ -2178,7 +1856,7 @@ private class AudioRenderer(
         }
         fadeInAfterGap = false
         writePcm(silenceScratch, 0, bytes)
-        // 静音之后再回来的真实音频要淡入（开标志，由 writePcm 消费）。
+
         fadeInAfterGap = true
     }
 
@@ -2186,12 +1864,6 @@ private class AudioRenderer(
         feedCodecInternal(payload, 0, payload.size, presentationTimeUs, adtsHeader = null)
     }
 
-    /**
-     * vc178：AAC 每包原是「`rtp.copyOfRange(12, size)` 拷一份 + `adtsFrame` 再拼一份」两次全量
-     * 拷贝（约 47 包/秒，老车机上是不必要的 GC 压力）。改为直接把 7 字节 ADTS 头与 RTP 载荷
-     * 分片写进 codec 输入缓冲，**零中间数组**。仅在输入缓冲装得下时走快路径，装不下仍退化到
-     * 原路径（保持"装不下就丢"的既有语义）。
-     */
     private fun feedAdtsFromRtp(rtp: ByteArray, payloadStart: Int, payloadLength: Int, presentationTimeUs: Long) {
         if (payloadLength <= 0) return
         val header = MediaCodecSupport.adtsHeader(payloadLength, format.sampleRate, format.channels)
@@ -2290,7 +1962,7 @@ private class AudioRenderer(
                     "head=${data.copyOfRange(offset, end).toHexString()}",
             )
         }
-        // M6f：起播淡入一次；此后每段"丢包补偿静音"之后也淡入一次，避免爆音。
+
         if (!fadeApplied || fadeInAfterGap) {
             fadeInAfterGap = false
             fadeApplied = true
@@ -2304,7 +1976,7 @@ private class AudioRenderer(
                 minOf(length - written, PREBUFFER_WRITE_CHUNK_BYTES)
             }
             val writeStarted = System.nanoTime()
-            // API16 适配：带 mode 的 AudioTrack.write 是 API 23+；低版本用阻塞语义的 int 重载（API 3）。
+
             val count = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 track.write(data, offset + written, writeLength, AudioTrack.WRITE_BLOCKING)
             } else {
@@ -2323,9 +1995,9 @@ private class AudioRenderer(
                 }
             }
         }
-        // M6f：记住最后一个采样值，丢包填静音前用它做一小段淡出（避免硬切静音的爆音）。
+
         if (length >= 2) lastSampleValue = readS16(data, offset + length - 2)
-        // M6k：记住刚写入的真实 PCM，供下一次丢包遮蔽复用（复用上一帧 + 淡出）。
+
         rememberPcmTail(data, offset, written)
     }
 
@@ -2336,17 +2008,11 @@ private class AudioRenderer(
         watermarkPauseNs = 0L
     }
 
-    /**
-     * M6v：queuedMs 估算（EasyPlay 逆向方案）。API16 没有 getUnderrunCount（API 24+），
-     * 用「累计写入字节 - 播放头帧数 × 帧宽」估算 track 里还没播完的毫秒数；
-     * 播放头跨 wrap 由 [AudioBufferProgress.queuedBytes] 处理，负值钳到 0（头读数异常时只退化、不误停）。
-     */
     private fun queuedMillis(track: AudioTrack): Long {
         if (bytesPerSecond <= 0) return 0L
         return bufferProgress.queuedBytes(track.playbackHeadPosition) * 1000L / bytesPerSecond
     }
 
-    /** 只暂停不 flush、不重置 track：已排队的 PCM 原样保留，恢复时接着播（消 underrun 咔哒声的关键）。 */
     private fun pauseForRebuffer(track: AudioTrack) {
         track.pause()
         playbackStarted = false
@@ -2354,7 +2020,6 @@ private class AudioRenderer(
         rebufferCount++
     }
 
-    /** 短促交互音不做低水位停轨：源发完即止，水位逻辑只会把残量卡成静音。 */
     private fun lowWatermarkExempt(audioType: String): Boolean =
         audioType == "speechrecognition" || audioType == "alert"
 
@@ -2362,17 +2027,11 @@ private class AudioRenderer(
         val track = track ?: return
         if (bufferProgress.shouldRebuffer(format.audioType, playbackStarted,
                 trackUnderruns(track) > underrunsAtPlaybackStart, queue.isEmpty(), track.playbackHeadPosition)) {
-            // The hardware buffer has actually drained. Pause without flushing or discarding PCM,
-            // then use the configured start threshold again when music resumes.
+
             pauseForRebuffer(track)
         } else if (playbackStarted && queue.isEmpty() && lowWatermarkMs > 0 &&
             queuedMillis(track) < lowWatermarkMs && !lowWatermarkExempt(format.audioType)) {
-            // M6v：低水位补缓冲（API<24 上 underrunCount 恒 0、上面的 reactive 判定失效，这是主路径）：
-            // queuedMs 跌破水位就先主动 pause（不 flush），等上层补包、prebuffer 攒到 startThreshold 再 play。
-            // 仅在压缩包队列已空时触发——队列还有货说明瓶颈在本地解码，写循环自己会追上，无需停轨。
-            // 1.0.9：speechrecognition/alert 是短促交互音（iPhone 发完就停，如 Siri「嘟」），
-            // 水位停轨只会让它反复 rebuffer 直至静音（214032 日志 rx=172 包 playing=false 实证）
-            // —— 这类流宁可放行残量（可能一次轻微咔哒），也绝不停轨。
+
             if (!lowWatermarkLogged) {
                 lowWatermarkLogged = true
                 report("Audio: low watermark audioType=${format.audioType} queuedMs=${queuedMillis(track)} " +
@@ -2382,26 +2041,23 @@ private class AudioRenderer(
             watermarkPauseNs = System.nanoTime()
         } else if (!playbackStarted && watermarkPauseNs != 0L && queue.isEmpty() &&
             System.nanoTime() - watermarkPauseNs >= WATERMARK_PAUSE_MAX_NS) {
-            // M6v：「暂停一小段」的界：等补缓冲超过 WATERMARK_PAUSE_MAX_NS 仍无新包，就放行残量——
-            // 流尾残量自然播完（否则被永久卡住）；长停顿则接受结尾一次咔哒，好过无限期静音。
-            // 残量已为 0 就只清标志保持暂停，等数据回来走正常 prebuffer。
+
             watermarkPauseNs = 0L
             if (queuedMillis(track) > 0L) startPlayback(track)
         }
-        // A short final burst may never reach the start threshold. Play it after a bounded wait.
+
         if (!playbackStarted && prebufferBytes > 0 && queue.isEmpty() &&
             System.nanoTime() - lastPcmWriteNs >= BUFFER_TAIL_WAIT_NS) {
             startPlayback(track)
         }
     }
 
-    // Persist counters even during packet starvation, and flush before disconnect releases the track.
     private fun logStatsIfDue(force: Boolean = false) {
         val now = System.nanoTime()
         if (statsWindowStartNs == 0L) statsWindowStartNs = now
         if (!force && now - statsWindowStartNs < STATS_WINDOW_NS) return
         val underruns = track?.let(::trackUnderruns) ?: 0
-        // M6v：track 内未播完的毫秒数（估算），配合 lowWaterMs 判读 rebuffer 是否按预期工作。
+
         val queuedMs = track?.let { queuedMillis(it) } ?: -1L
         val lastRx = lastArrivalNs.get()
         BandwidthMonitor.setAudioMetrics(
@@ -2428,7 +2084,6 @@ private class AudioRenderer(
         statsWindowStartNs = now
     }
 
-    /** 16-bit little-endian 采样读写（带符号）。淡入/淡出必须按有符号数算，否则负采样会被放大成正数（爆音）。 */
     private fun readS16(data: ByteArray, position: Int): Int {
         val raw = (data[position].toInt() and 0xff) or (data[position + 1].toInt() shl 8)
         return if (raw >= 0x8000) raw - 0x10000 else raw
@@ -2460,12 +2115,12 @@ private class AudioRenderer(
 
     @Synchronized
     private fun release() {
-        // M6c/M6d：流结束就撤掉"通道活跃"（PHONE→App 恢复默认路由；NAVIGATION→音乐恢复原音量）。
+
         if (channelActiveNotified) {
             channelActiveNotified = false
             onChannelState?.invoke(routeChannel, false)
         }
-        // M5a：软件 OPUS 解码器与 MediaCodec 互斥，两者都要在流结束时释放。
+
         val currentNativeDecoder = nativeOpusDecoder
         nativeOpusDecoder = null
         if (currentNativeDecoder != null) {
@@ -2477,12 +2132,12 @@ private class AudioRenderer(
             try {
                 codec.stop()
             } catch (_: Exception) {
-                // Best effort.
+
             }
             try {
                 codec.release()
             } catch (_: Exception) {
-                // Best effort.
+
             }
         }
         val track = track
@@ -2491,22 +2146,21 @@ private class AudioRenderer(
             try {
                 track.pause()
             } catch (_: Exception) {
-                // Best effort.
+
             }
             try {
                 track.flush()
             } catch (_: Exception) {
-                // Best effort.
+
             }
             try {
                 track.release()
             } catch (_: Exception) {
-                // Best effort.
+
             }
         }
     }
 
-    /** AtomicLong.accumulateAndGet 是 API 24+，CAS 循环实现同语义。 */
     private fun updateMaxArrivalGap(value: Long) {
         while (true) {
             val current = maxArrivalGapMs.get()
@@ -2523,37 +2177,31 @@ private class AudioRenderer(
         const val INPUT_TIMEOUT_US = 10_000L
         const val AUDIO_POLL_MILLIS = 10L
         const val BUFFER_TAIL_WAIT_NS = 500_000_000L
-        // M6v：低水位 pause 后等补缓冲的最长时长（「一小段」）；超时放行残量，防止流尾被永久卡住。
+
         const val WATERMARK_PAUSE_MAX_NS = 1_000_000_000L
-        // Holds a burst after a Wi-Fi gap (~4 s of AAC) instead of dropping it.
+
         const val MAX_QUEUED_PACKETS = 192
         const val PREBUFFER_WRITE_CHUNK_BYTES = 2 * 1024
-        // vc156：媒体预缓冲水位（移植自上游 0.2.21 BufferedAudioStream.LEAD_MILLIS）——
-        // 播放时保持约 1s 音频领先于实时，盖住无线链路常见数百 ms~1s 的断流。
+
         const val PREBUFFER_LEAD_MILLIS = 1000L
-        // vc156（#814）：积压恢复诊断限报次数（防持续积压刷爆日志）。
+
         const val MAX_LAG_RECOVERY_REPORTS = 5
         const val STATS_TAG = "DiPlay-AudioStats"
         const val STATS_WINDOW_NS = 5_000_000_000L
         const val DECODED_BUFFER_LOG_INTERVAL = 50
-        // P0: frame-loss compensation bounds. Worst observed wireless loss burst is ~640 ms.
+
         const val MAX_FRAME_US = 1_000_000L
         const val MAX_COMPENSATE_US = 1_000_000L
-        // M6k：缺口超过该长度就不再用"平铺上一帧"（会变持续音调），改填淡出静音。
-        // 取 40ms ≈ 2 个 AAC 帧——真实音频帧长 21.3ms，短缺口复用一两次是合理遮蔽。
+
         const val MAX_CONCEAL_REPEAT_US = 40_000L
         const val MAX_PACKET_IDLE_NS = 1_000_000_000L
         const val MAX_COMPENSATE_LOG = 20
     }
 }
 
-// ---- API16 兼容 helper（顶层，供 AndroidMediaSink/AudioRenderer/VideoDecoder 共用） ----
-
-/** MediaCodec.getName 是 API 18+，低版本仅日志用途，回退 "unknown"。 */
 private fun codecName(codec: MediaCodec): String =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN_MR2) codec.name else "unknown"
 
-/** MediaCodec.getInputBuffer 是 API 21+，低版本改用 getInputBuffers()[index]（API 16）。 */
 private fun codecInputBuffer(codec: MediaCodec, index: Int): ByteBuffer? =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
         codec.getInputBuffer(index)
@@ -2561,7 +2209,6 @@ private fun codecInputBuffer(codec: MediaCodec, index: Int): ByteBuffer? =
         codec.inputBuffers.getOrNull(index)
     }
 
-/** MediaCodec.getOutputBuffer 是 API 21+，低版本改用 getOutputBuffers()[index]（API 16）。 */
 private fun codecOutputBuffer(codec: MediaCodec, index: Int): ByteBuffer? =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
         codec.getOutputBuffer(index)
@@ -2569,29 +2216,9 @@ private fun codecOutputBuffer(codec: MediaCodec, index: Int): ByteBuffer? =
         codec.outputBuffers.getOrNull(index)
     }
 
-/** AudioTrack.getUnderrunCount 是 API 24+，低版本无此指标，返回 0。 */
 private fun trackUnderruns(track: AudioTrack): Int =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) track.underrunCount else 0
 
-/**
- * 本机是否存在该 mime 的编/解码器组件（M4m，2026-10-03 实证）。
- *
- * **为什么必须"先查字典再创建"**：C8815（API16）上对**本机不存在的 OPUS** 调
- * `MediaCodec.createDecoderByType("audio/opus")`，会在厂商 OMX/stagefright 层**原生崩溃**：
- * 日志最后一行就是 `Audio: creating decoder mime=audio/opus …`，之后进程直接消失、没有 `[crash]`
- * （`catch (Exception)` 与 `catch (Throwable)` 都拦不住，因为进程不是被 Java 异常杀掉的）。
- * 查组件列表只是读 media_codecs.xml，**不实例化组件**，所以安全。
- *
- * ⚠️ **M6h 修正（T43 实证，勿回退）**：低版本**不能**走 `MediaCodecList` —— 那个类是
- * **API 21 才引入**的，在 C8815（API16）上 `Class.forName("android.media.MediaCodecList")`
- * 直接抛异常，于是清单恒为空：日志里是 `video/avc decoders=[] software=none`，
- * `softwareDecoderNameFor` 恒返 null ⇒ **「强制软解」在 API16 上等于没开**（勾了也回落厂商硬解）。
- * API16–20 的正确入口是 **`MediaCodec.getCodecCount()` / `getCodecInfoAt(int)`**（均为静态，
- * 也已从 compileSdk 34 的 android.jar 移除，同样只能反射）。
- *
- * 查询本身失败时的兜底：只禁掉"API<21 上的 OPUS"这个已知会崩的组合，其余放行——
- * 免得探针异常反而把能用的 AAC 也一起禁掉、连音乐都没声音了。
- */
 internal fun codecComponentExists(mime: String, encoder: Boolean): Boolean {
     val infos = codecProbe.infos
     if (infos.isNotEmpty()) {
@@ -2601,32 +2228,19 @@ internal fun codecComponentExists(mime: String, encoder: Boolean): Boolean {
         mime == MediaFormat.MIMETYPE_AUDIO_OPUS)
 }
 
-/** M6e：列出本机所有支持 mime 的解码器名字（诊断用，确认这台机器到底有没有软解可用）。 */
 internal fun decoderNamesFor(mime: String): List<String> =
     codecProbe.infos
         .filter { !it.isEncoder && mime in it.supportedTypes }
         .map { it.name }
 
-/** M6i：探测结果的一句话摘要（进文件日志，用于判断"空表"到底是哪一步挂了）。 */
 internal fun codecProbeNote(): String = codecProbe.note
 
-/**
- * M6i：本机编解码器清单的探测结果。
- *
- * T43/T44 两次实测在 C8815 上都得到 `decoders=[]`，但当时失败原因只写了 logcat、
- * **没有进文件日志**，等于没有证据。这里改成：逐策略尝试，并把**每个策略的异常类型与消息**
- * 记进 [note]，随视频清单行一起落盘，下一次就能直接看到是哪一步、为什么挂。
- */
 private class CodecProbe(val infos: List<MediaCodecInfo>, val note: String)
 
 private val codecProbe: CodecProbe by lazy { probeCodecList() }
 
 private class LegacyCodecProbe(val name: String, val load: () -> List<MediaCodecInfo>)
 
-/**
- * API16–20 的候选探测策略。官方入口是 [MediaCodec] 的静态方法（[MediaCodecList] 是 API21 才有的类），
- * 但厂商 ROM 可能把它放在别处，故逐个试；顺序即优先级。
- */
 private val LEGACY_CODEC_PROBES = listOf(
     LegacyCodecProbe("MediaCodec.static") {
         val clazz = Class.forName("android.media.MediaCodec")
@@ -2683,16 +2297,6 @@ private fun probeCodecList(): CodecProbe {
 private fun describe(error: Throwable): String =
     error.javaClass.simpleName + (error.message?.let { "($it)" } ?: "")
 
-/**
- * M6i：给 `createDecoder` 用的软解选择 —— **清单优先，拿不到清单就按"已知软解组件名"逐个试**。
- *
- * T44 实测：C8815 上清单恒为空，于是"强制软解"等于没开（勾了仍回落厂商硬解）。兜底分两级：
- * ① 只读 ROM 的 `media_codecs.xml` 判断组件名是否声明（零风险，能读到时不给 ROM 任何机会崩）；
- * ② 读不到 XML 才真去 `createByCodecName` 试一把，并逐个 try/catch。
- *
- * ⚠️ 只在用户**显式打开"强制软解"**时才调用（风险受控）。T32 的教训是"按 mime 查找不存在的
- * 组件"会在厂商 OMX 层原生崩进程，所以这里只按**具体组件名**试、并优先走只读判断。
- */
 internal fun probeSoftwareDecoderName(mime: String): String? {
     decoderNamesFor(mime).firstOrNull(::isSoftwareDecoderName)?.let { return it }
     for (name in KNOWN_SOFTWARE_DECODERS[mime].orEmpty()) {
@@ -2709,7 +2313,6 @@ private fun isSoftwareDecoderName(name: String): Boolean =
     name.startsWith("OMX.google.") || name.startsWith("c2.android.") ||
         name.startsWith("c2.soft.") || name.contains("sw.decoder", ignoreCase = true)
 
-/** 读 ROM 的 media_codecs.xml 判断组件名是否存在（只读文件，零风险）。null = 哪个都读不到。 */
 private fun codecNameDeclaredInRom(name: String): Boolean? {
     for (path in MEDIA_CODECS_XML_PATHS) {
         val file = java.io.File(path)
@@ -2732,7 +2335,6 @@ private fun canCreateCodec(name: String): Boolean = try {
     false
 }
 
-/** 已知的通用软解组件名（按 AOSP 惯例命名；老机器上通常存在）。 */
 private val KNOWN_SOFTWARE_DECODERS = mapOf(
     MediaFormat.MIMETYPE_VIDEO_AVC to listOf(
         "OMX.google.h264.decoder",
@@ -2751,9 +2353,11 @@ private val MEDIA_CODECS_XML_PATHS = listOf(
     "/system/vendor/etc/media_codecs.xml",
 )
 
-/**
- * M6e：挑一个软件解码器（API<29 没有 isSoftwareOnly，按厂商前缀判断）。
- * 8815/C8815 这类老机型的厂商硬解偶发异常时，用它做兜底/二分定位。
- */
 internal fun softwareDecoderNameFor(mime: String): String? =
     decoderNamesFor(mime).firstOrNull(::isSoftwareDecoderName)
+
+private fun defaultDecoderNameFor(mime: String): String? = try {
+    decoderNamesFor(mime).firstOrNull()
+} catch (error: Throwable) {
+    null
+}

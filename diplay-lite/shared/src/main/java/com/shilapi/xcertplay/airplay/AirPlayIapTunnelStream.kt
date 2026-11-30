@@ -5,12 +5,6 @@ import java.io.IOException
 import java.util.ArrayDeque
 import kotlin.math.min
 
-/**
- * Full-duplex adapter for the CarPlay iAP2 DataStream.
- *
- * Inbound iAP2 bytes come from [IapTunnel]; outbound bytes are sent over the encrypted AirPlay
- * event channel using the `iAPSendMessage` command.
- */
 internal class AirPlayIapTunnelStream(
     private val session: AirPlaySession,
     private val tunnel: IapTunnel,

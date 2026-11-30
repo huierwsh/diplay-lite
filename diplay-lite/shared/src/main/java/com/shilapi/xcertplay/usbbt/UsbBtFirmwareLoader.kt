@@ -9,24 +9,11 @@ import java.io.FileNotFoundException
 import java.io.IOException
 import java.util.Locale
 
-/**
- * 外置 USB 蓝牙 dongle 固件下载（vc190，方案 A 完整移植，自 legacy v0.2.98 源码适配）。
- *
- * 设计要点（与上游参考实现一致，仅把 HCI 传输从 UsbBtHci 改为本仓 UsbBtDriver）：
- * - 通过注入的 [command] lambda 发 HCI 厂商命令、[readAsset] lambda 读 APK 内固件资产；
- * - Realtek ROM 模式芯片（如 CM390 / RTL8761BUV，VID 0x0bda）上电处于 bootloader，
- *   必须先下载对应固件才能让 HCI 正常响应；本仓此前剥离该子系统 ⇒ CM390 不可用。
- * - CSR8510 等固件片内芯片走 [LoadResult.NoFirmwareNeeded] 空过，[UsbBtDriver] 现有路径不受影响。
- * - 固件二进制（Realtek blob）来自 linux-firmware，按 LICENCE.rtlwifi_firmware.txt 再分发，
- *   构建期从私有目录 [auth/usbbt_fw] 注入 APK，永不进公开源码仓（见 FIRMWARE.md）。
- *
- * 协议与芯片映射核对来源见 FIRMWARE.md（Linux btrtl.c / WHENCE / 许可全文）。
- */
 class UsbBtFirmwareLoader internal constructor(
     private val command: (Int, ByteArray, Int) -> HciResult<ByteArray>,
     private val readAsset: (String) -> ByteArray?,
 ) {
-    /** HCI 命令执行结果（去 UsbBtHci 依赖，本仓自持）。 */
+
     sealed class HciResult<out T> {
         data class Ok<T>(val value: T) : HciResult<T>()
         data class Failed(val reason: String) : HciResult<Nothing>()
@@ -40,7 +27,7 @@ class UsbBtFirmwareLoader internal constructor(
         { name ->
             try {
                 assets.open(name).use { stream ->
-                    // Bound both corrupt local overrides and future asset additions.
+
                     val output = java.io.ByteArrayOutputStream()
                     val buffer = ByteArray(8_192)
                     while (true) {
@@ -73,7 +60,6 @@ class UsbBtFirmwareLoader internal constructor(
 
         enum class ChipFamily { REALTEK, BROADCOM, CSR_NO_FW, OTHER }
 
-        /** VID/PID hints are only used when the controller cannot return its real identity. */
         fun detectChipFamily(vendorId: Int, productId: Int): ChipFamily = when {
             vendorId == VID_REALTEK ||
                 vendorId == VID_UGREEN_HAYLOU && productId in listOf(0x6275, 0x8771) ||
@@ -92,7 +78,6 @@ class UsbBtFirmwareLoader internal constructor(
             else -> ChipFamily.OTHER
         }
 
-        /** Local overrides are exact device matches; chip firmware is selected from HCI version. */
         fun getCandidateFirmwareAssets(vendorId: Int, productId: Int): List<String> = listOf(
             assetNameFor(vendorId, productId,
                 if (detectChipFamily(vendorId, productId) == ChipFamily.BROADCOM) ".hcd" else ".bin"),
@@ -131,7 +116,6 @@ class UsbBtFirmwareLoader internal constructor(
         }
     }
 
-    /** Called after Reset even when Reset succeeded; a responding ROM may still need its patch. */
     fun loadForDevice(vendorId: Int, productId: Int, localVersion: ByteArray? = null): LoadResult = try {
         val family = detectChipFamily(vendorId, productId)
         var version = localVersion?.let { RealtekFirmware.Version.parse(it) }
@@ -168,7 +152,7 @@ class UsbBtFirmwareLoader internal constructor(
         val override = readAsset(exact)
         val asset = if (override != null) exact else profile.firmwareAsset
         val firmware = override ?: readAsset(asset) ?: throw IOException("missing required firmware: $asset")
-        // A device override may have its own config. Otherwise use the matching USB profile config.
+
         val key = if (RealtekFirmware.isV2(firmware)) {
             val reply = send(0xfc61, byteArrayOf(0x10, 0xa4.toByte(), 0xad.toByte(), 0, 0xb0.toByte()))
             require(reply.size == 3) { "malformed Realtek security key reply" }
@@ -191,7 +175,7 @@ class UsbBtFirmwareLoader internal constructor(
             }
             fragments++
         }
-        // The final fragment activates the patch. Verify a complete version reply before reporting success.
+
         val running = RealtekFirmware.Version.parse(send(READ_LOCAL_VERSION_INFORMATION))
             ?: throw IOException("malformed post-upload version reply")
         require(running.manufacturer == RealtekFirmware.COMPANY_ID) { "post-upload controller identity mismatch" }

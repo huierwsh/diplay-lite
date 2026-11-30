@@ -10,7 +10,6 @@ import android.os.Process
 import android.util.Log
 import java.security.MessageDigest
 
-/** Ordinary-app IPC to the real stock receiver. No shell, local socket or permission grant. */
 internal class BydStandaloneHudOutput private constructor(context: Context) {
     private val app = context.applicationContext
     private val prefs = app.getSharedPreferences("byd_standalone_hud", Context.MODE_PRIVATE)
@@ -28,7 +27,7 @@ internal class BydStandaloneHudOutput private constructor(context: Context) {
 
     init {
         Log.i(TAG, "Standalone navigation ready uid=${Process.myUid()} helper=none")
-        // Retain the journal if dispatch fails; the next scheduled tick retries.
+
         runCatching { session.clear() }.onFailure { Log.w(TAG, "Startup clear will retry", it) }
     }
 
@@ -44,7 +43,6 @@ internal class BydStandaloneHudOutput private constructor(context: Context) {
         fun create(context: Context): BydStandaloneHudOutput? =
             if (available(context)) BydStandaloneHudOutput(context) else null
 
-        /** Enable production and diagnostic packages only on the physically tested firmware. */
         fun available(context: Context): Boolean {
             if (Build.VERSION.SDK_INT < 28 || context.packageName !in setOf(
                     "com.andrerinas.headunitrevived", "com.shihab.diplay",

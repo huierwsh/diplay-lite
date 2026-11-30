@@ -12,7 +12,6 @@ internal sealed interface VideoJob {
     object Resync : VideoJob { override fun toString() = "Resync" }
 }
 
-/** Do not resume dependent pictures after losing a reference frame. */
 internal class VideoReferenceChain {
     var needsKeyFrame = true
         private set
@@ -21,15 +20,13 @@ internal class VideoReferenceChain {
     fun onQueued() { needsKeyFrame = false }
 }
 
-/** Limit latency and memory without ever dropping a reference frame silently. */
 internal class VideoDecodeQueue(
-    // Wi-Fi delivers frames in bursts after a radio gap; the decoder's 250 ms age check bounds latency.
+
     private val maxFrames: Int = 60,
     private val maxBytes: Int = 8 * 1024 * 1024,
 ) {
     private val jobs = LinkedBlockingQueue<VideoJob>()
-    // 1.1.3（性能）：帧到达速率最高 60fps，原实现每次 offer 都 filterIsInstance 全队列扫一遍
-    // （O(n) 扫描 + 临时集合分配，且与解码线程共用一把锁）→ 改为运行计数，检查 O(1)。
+
     private var frameCount = 0
     private var frameBytes = 0L
 
@@ -39,7 +36,7 @@ internal class VideoDecodeQueue(
                 discardFrames()
                 jobs.offer(VideoJob.Resync)
             }
-            // A single oversized frame is also a lost reference chain.
+
             if (job.nalus.size > maxBytes) return
             frameCount++
             frameBytes += job.nalus.size
@@ -48,7 +45,7 @@ internal class VideoDecodeQueue(
     }
 
     @Synchronized fun discardFrames() {
-        // API16 适配：LinkedBlockingQueue.removeIf 是 API 24+，改手动迭代移除。
+
         val iterator = jobs.iterator()
         while (iterator.hasNext()) {
             val job = iterator.next()
@@ -64,7 +61,7 @@ internal class VideoDecodeQueue(
 
     fun poll(timeoutMillis: Long): VideoJob? {
         val job = jobs.poll(timeoutMillis, TimeUnit.MILLISECONDS) ?: return null
-        // 计数修正只在解码线程发生（单消费者），加锁只为与 offer 的检查互斥。
+
         if (job is VideoJob.Frame) synchronized(this) {
             frameCount--
             frameBytes -= job.nalus.size
@@ -73,7 +70,6 @@ internal class VideoDecodeQueue(
     }
 }
 
-/** Drain output while waiting for input: full output buffers can otherwise starve input forever. */
 internal object VideoInputPump {
     fun acquire(
         running: () -> Boolean,
