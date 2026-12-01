@@ -32,6 +32,7 @@ import com.shilapi.xcertplay.airplay.AirPlaySessionListener
 import com.shilapi.xcertplay.airplay.CarPlayMediaEngine
 import com.shilapi.xcertplay.airplay.PairingStore
 import com.shilapi.xcertplay.diag.AnchorLog
+import com.shilapi.xcertplay.diag.boundedTrace
 import com.shilapi.xcertplay.location.AndroidCarPlayLocationProvider
 import com.shilapi.xcertplay.media.AndroidMediaSink
 import com.shilapi.xcertplay.mfi.LocalMfiAuthenticationClient
@@ -257,7 +258,27 @@ class LiteSessionService : Service() {
         T3NetProbe.schedule(this, "session")
 
         LiteLog.beginSession()
-        startController()
+        // vc339L：连接前热点自检 —— 勾了"开机自动开启热点"且通道非 usb 时，AP 未开就先开。
+        // 原实现只在 BOOT_COMPLETED 跑一次，系统中途关掉热点后整轮连接卡在
+        // "The car hotspot is off."（日志里 hotstart 只有一行 autoAp=true）。
+        val needHotspot = LiteConfig.load(this).bootAutoHotspot && requestedChannel != "usb"
+        if (needHotspot) {
+            Thread {
+                LiteLog.log("service", "连接前热点自检开始 channel=$requestedChannel")
+                val ready = try {
+                    BootReceiver.ensureHotspotForConnect(this)
+                } catch (error: Throwable) {
+                    LiteLog.log("service", "连接前热点自检异常: ${error.boundedTrace()}")
+                    false
+                }
+                LiteLog.log("service", "连接前热点自检结果=${if (ready) "ready" else "not-ready"}")
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    if (current === this) startController()
+                }
+            }.start()
+        } else {
+            startController()
+        }
         return START_STICKY
     }
 

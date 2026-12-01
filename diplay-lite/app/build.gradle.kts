@@ -20,8 +20,10 @@ android {
 
         targetSdk = 34
 
-        versionCode = 339
-        versionName = "1.7.6-vc339"
+        // 本地包（AC8227L 诊断用）：大版本跟随上游 vc339，三位小版本为本地改动序号。
+        // 339.001 → versionCode 339001（上游规则见文件末尾的版本自检）。
+        versionCode = 339001
+        versionName = "1.7.6-vc339.001"
     }
 
     defaultConfig {
@@ -219,21 +221,29 @@ tasks.register("ciRelease") {
 
 run {
     val checkedName = android.defaultConfig.versionName ?: ""
+    // 本地约定：大版本跟随上游 + 三位小版本（vc339.001 → 339001）。
     val checkedCode = android.defaultConfig.versionCode
-    val versionNamePattern = Regex("""^\d\.\d\.\d-vc\d+$""")
+    val versionNamePattern = Regex("""^\d\.\d\.\d-vc\d+(\.\d{3})?$""")
     if (!versionNamePattern.matches(checkedName)) {
         throw GradleException(
-            "VERSION CHECK FAILED: versionName=\"$checkedName\" does not match a.b.c-vcN.\n" +
-                "  expected: each of a/b/c is ONE digit 0-9, then \"-vc<versionCode>\" (e.g. 1.5.1-vc250)\n" +
+            "VERSION CHECK FAILED: versionName=\"$checkedName\" does not match a.b.c-vcN or a.b.c-vcN.mmm.\n" +
+                "  expected: \"-vc<versionCode>\"（上游原版）或 \"-vc<大版本>.<三位小版本>\"（本地包，如 1.7.6-vc339.001）\n" +
                 "  actual:   versionName=\"$checkedName\", versionCode=$checkedCode\n" +
                 "  rule: sync spec section 8 (工程文档/10-同步规范.md §8)"
         )
     }
-    val nameCode = checkedName.substringAfter("-vc").toIntOrNull()
-    if (nameCode != checkedCode) {
+    val tail = checkedName.substringAfter("-vc")
+    val derivedCode = if (tail.contains('.')) {
+        val major = tail.substringBefore('.').toIntOrNull()
+        val minor = tail.substringAfter('.').toIntOrNull()
+        if (major != null && minor != null) major * 1000 + minor else null
+    } else {
+        tail.toIntOrNull()
+    }
+    if (derivedCode != checkedCode) {
         throw GradleException(
-            "VERSION CHECK FAILED: vc in versionName (${nameCode ?: "unparsable"}) != versionCode ($checkedCode).\n" +
-                "  expected: versionName ends with \"-vc$checkedCode\"\n" +
+            "VERSION CHECK FAILED: vc in versionName (${derivedCode ?: "unparsable"}) != versionCode ($checkedCode).\n" +
+                "  expected: 上游版 = vcN ↔ N；本地版 = vc<major>.<mmm> ↔ major*1000+mmm（如 vc339.001 ↔ 339001）\n" +
                 "  actual:   versionName=\"$checkedName\", versionCode=$checkedCode\n" +
                 "  rule: sync spec section 8 (工程文档/10-同步规范.md §8)"
         )
