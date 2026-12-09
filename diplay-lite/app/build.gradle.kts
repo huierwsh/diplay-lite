@@ -21,9 +21,9 @@ android {
         targetSdk = 34
 
         // 本地包（AC8227L 诊断用）：大版本跟随上游 vc339，三位小版本为本地改动序号。
-        // 339.001 → versionCode 339001（上游规则见文件末尾的版本自检）。
-        versionCode = 339001
-        versionName = "1.7.6-vc339.001"
+        // 339.002 → versionCode 339002（上游规则见文件末尾的版本自检）。
+        versionCode = 339002
+        versionName = "1.7.6-vc339.002"
     }
 
     defaultConfig {

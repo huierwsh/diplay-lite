@@ -1472,12 +1472,19 @@ class MainActivity : Activity() {
 
         if (page != "home") {
 
-            ballRoot.alpha = 1f
+            if (::ballRoot.isInitialized) {
+                ballRoot.alpha = 1f
+                ballRoot.visibility = View.VISIBLE
+            }
             return
         }
         panel.visibility = if (visible) View.VISIBLE else View.GONE
 
-        ballRoot.alpha = if (visible) 0.5f else 1f
+        if (::ballRoot.isInitialized) {
+            ballRoot.visibility = if (visible) View.VISIBLE else View.GONE
+            ballRoot.alpha = if (visible) 0.5f else 1f
+        }
+        LiteLog.log("ui", "悬浮球：出画页${if (visible) "显示" else "隐藏"}")
     }
 
     private fun attachBallDrag(ball: View, params: FrameLayout.LayoutParams) {
