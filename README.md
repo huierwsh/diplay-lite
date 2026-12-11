@@ -55,6 +55,10 @@ DiAuto 风格界面。上游署名、许可与移植溯源详见
 第一步即运行 `scripts/check_public_tree.py`，任何私钥、凭证或打包产物进入索引都会让
 构建直接失败。本地亦可直接执行该脚本做提交前自检。
 
+**运行期身份资产的获取**：源码树与 git 历史中不含上述两个文件；本仓库的 Release 附件（如
+[vc339.002](https://github.com/huierwsh/diplay-lite/releases/tag/vc339.002)）另行提供了
+`identity.pk8` 与 `certificate.p7b`，仅供自行出包时下载使用，不要把它们提交回源码树。
+
 **发行包已提供，日常使用无需自行编译**：每版发行 APK 在 Gitee 开源仓
 [Releases](https://gitee.com/wangliunian/diplay-lite/releases) 提供，包内已含实验性
 CarPlay 配件身份，可直接安装使用；源码仓与源码包不包含任何身份资产。
