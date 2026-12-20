@@ -134,31 +134,48 @@ class BootReceiver : BroadcastReceiver() {
         }
     }
 
-    internal fun ensureHotspotOnImpl(context: Context, recheckAs: String?) {
+    /**
+     * 热点开启主体（开机自启 / 热点补启共用）。
+     *
+     * vc339L：拆出 [tag] 与 [readyWaitMs]，供连接前自检复用——原实现只由开机流程调用一次，
+     * 连接流程只有"检查"没有"开启"，热点中途被系统关掉后整轮连接直接失败。
+     */
+    internal fun ensureHotspotOnImpl(
+        context: Context,
+        recheckAs: String?,
+        tag: String = "boot",
+        readyWaitMs: Int = 10_000,
+    ): Boolean {
         val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
         if (wifi == null) {
-            LiteLog.log("boot", "WifiManager 不可用，跳过热点自启")
-            return
+            LiteLog.log(tag, "WifiManager 不可用，跳过热点自启")
+            return false
         }
         val beforeState = wifiApState(wifi)
-        LiteLog.log("boot", "热点自启前 AP state=$beforeState（13=已开启）")
+        LiteLog.log(tag, "热点自启前 AP state=$beforeState（13=已开启）")
         if (beforeState == 13) {
-            LiteLog.log("boot", "热点已开启")
-            return
+            LiteLog.log(tag, "热点已开启")
+            return true
         }
-        if (recheckAs != null && HotspotRecovery.recheck(context, recheckAs, wifi, 1)) return
+        if (recheckAs != null && HotspotRecovery.recheck(context, recheckAs, wifi, 1)) return false
 
-        val started = tryStartAp(wifi, 1)
-        if (started) return
-        LiteLog.log("boot", "热点第1次未成功，重试一次")
-        if (recheckAs != null && HotspotRecovery.recheck(context, recheckAs, wifi, 2)) return
-        val started2 = tryStartAp(wifi, 2)
+        val started = tryStartAp(wifi, 1, tag, readyWaitMs)
+        if (started) return true
+        LiteLog.log(tag, "热点第1次未成功，重试一次")
+        if (recheckAs != null && HotspotRecovery.recheck(context, recheckAs, wifi, 2)) return false
+        val started2 = tryStartAp(wifi, 2, tag, readyWaitMs)
         if (!started2) {
-            LiteLog.log("boot", "热点自启结果=timeout(第2次) AP state=${wifiApState(wifi)}")
+            LiteLog.log(tag, "热点自启结果=timeout(第2次) AP state=${wifiApState(wifi)}")
         }
+        return started2
     }
 
-    internal fun tryStartAp(wifi: WifiManager, attempt: Int): Boolean {
+    internal fun tryStartAp(
+        wifi: WifiManager,
+        attempt: Int,
+        tag: String = "boot",
+        readyWaitMs: Int = 10_000,
+    ): Boolean {
 
         try {
             var staWaited = 0
@@ -171,32 +188,32 @@ class BootReceiver : BroadcastReceiver() {
                 Thread.sleep(100)
                 staWaited += 100
             }
-            LiteLog.log("boot", "STA 停稳轮询(第${attempt}次) waited=${staWaited}ms stillOn=${wifi.isWifiEnabled}")
+            LiteLog.log(tag, "STA 停稳轮询(第${attempt}次) waited=${staWaited}ms stillOn=${wifi.isWifiEnabled}")
         } catch (error: Throwable) {
-            LiteLog.log("boot", "STA 停稳轮询异常(第${attempt}次)（${error.javaClass.name}）: ${error.message}")
+            LiteLog.log(tag, "STA 停稳轮询异常(第${attempt}次)（${error.javaClass.name}）: ${error.message}")
         }
         return try {
             val accepted = WifiManager::class.java
                 .getMethod("setWifiApEnabled", WifiConfiguration::class.java, Boolean::class.javaPrimitiveType)
                 .invoke(wifi, null, true) as? Boolean ?: false
             if (accepted) {
-                LiteLog.log("boot", "热点自启 setWifiApEnabled=true(第${attempt}次)")
+                LiteLog.log(tag, "热点自启 setWifiApEnabled=true(第${attempt}次)")
 
-                waitApReady(wifi, attempt)
+                waitApReady(wifi, attempt, tag, readyWaitMs)
             } else {
 
-                LiteLog.log("boot", "归因=返回false(第${attempt}次) AP state=${wifiApState(wifi)}")
+                LiteLog.log(tag, "归因=返回false(第${attempt}次) AP state=${wifiApState(wifi)}")
                 false
             }
         } catch (error: Throwable) {
             when {
                 error is NoSuchMethodException ->
-                    LiteLog.log("boot", "归因=方法不存在(第${attempt}次) ${error.javaClass.name}: ${error.message}")
+                    LiteLog.log(tag, "归因=方法不存在(第${attempt}次) ${error.javaClass.name}: ${error.message}")
                 error is java.lang.reflect.InvocationTargetException && error.cause is SecurityException ->
-                    LiteLog.log("boot", "归因=被拒(第${attempt}次) ${error.javaClass.name} cause=SecurityException: ${error.cause?.message}")
+                    LiteLog.log(tag, "归因=被拒(第${attempt}次) ${error.javaClass.name} cause=SecurityException: ${error.cause?.message}")
                 else ->
                     LiteLog.log(
-                        "boot",
+                        tag,
                         "归因=其他(第${attempt}次) ${error.javaClass.name} cause=${error.cause?.javaClass?.name ?: "无"}: ${error.message}",
                     )
             }
@@ -204,11 +221,15 @@ class BootReceiver : BroadcastReceiver() {
         }
     }
 
-    internal fun waitApReady(wifi: WifiManager, attempt: Int): Boolean {
-        val apReadyWaitMs = 10_000
+    internal fun waitApReady(
+        wifi: WifiManager,
+        attempt: Int,
+        tag: String = "boot",
+        readyWaitMs: Int = 10_000,
+    ): Boolean {
         var waited = 0
         var state = wifiApState(wifi)
-        while (waited < apReadyWaitMs && state != 13) {
+        while (waited < readyWaitMs && state != 13) {
             try {
                 Thread.sleep(500)
             } catch (_: InterruptedException) {
@@ -218,7 +239,7 @@ class BootReceiver : BroadcastReceiver() {
             state = wifiApState(wifi)
         }
         LiteLog.log(
-            "boot",
+            tag,
             "热点自启结果=${if (state == 13) "ready" else "timeout"}(第${attempt}次) AP state=$state waited=${waited}ms",
         )
         return state == 13
@@ -229,6 +250,52 @@ class BootReceiver : BroadcastReceiver() {
     } catch (error: Throwable) {
         LiteLog.log("boot", "getWifiApState 调用失败（${error.javaClass.name}）: ${error.message}")
         -1
+    }
+
+    companion object {
+        /**
+         * vc339L：连接前热点自检。勾了"开机自动开启热点"且通道非 usb 时，由
+         * [LiteSessionService] 在 [startController] 之前调用：AP 未开（11/12/15）就先开，
+         * 最长等 6s，返回 true = 已就绪（13）。
+         *
+         * 与 vc339 新增的 HotspotRecovery 共用同一把 execGate：补启线程持锁时不再重复开热点，
+         * 改为轮询等它就绪（最多 6s），避免两路同时 setWifiApEnabled 互相打断。
+         */
+        fun ensureHotspotForConnect(context: Context): Boolean {
+            val app = context.applicationContext
+            val wifi = app.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wifi == null) {
+                LiteLog.log("connect", "WifiManager 不可用，跳过连接前热点自检")
+                return false
+            }
+            if (BootReceiver().wifiApState(wifi) == 13) {
+                LiteLog.log("connect", "热点已就绪，跳过连接前自检")
+                return true
+            }
+            if (!HotspotRecovery.tryAcquireExec("connect")) {
+                LiteLog.log("connect", "热点补启进行中，等待其就绪（上限 6s）")
+                var waited = 0
+                while (waited < 6_000) {
+                    try {
+                        Thread.sleep(250)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                    waited += 250
+                    if (BootReceiver().wifiApState(wifi) == 13) {
+                        LiteLog.log("connect", "热点补启已就绪 waited=${waited}ms")
+                        return true
+                    }
+                }
+                LiteLog.log("connect", "热点补启未在 6s 内就绪 waited=${waited}ms")
+                return false
+            }
+            try {
+                return BootReceiver().ensureHotspotOnImpl(app, recheckAs = null, tag = "connect", readyWaitMs = 6_000)
+            } finally {
+                HotspotRecovery.releaseExec()
+            }
+        }
     }
 }
 
